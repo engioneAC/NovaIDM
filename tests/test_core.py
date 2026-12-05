@@ -879,11 +879,115 @@ def test_dash_dual_track_ffmpeg_mux_via_bridge() -> None:
             th.join(timeout=2.0)
 
 
+def test_extended_bridge_apis() -> None:
+    """Verify Phase 1 extended bridge endpoints for the WebView/React desktop shell."""
+    from core.gpt_client import GPTService
+    from server.bridge import LocalBridgeServer
+
+    payload = b"NovaIDM extended bridge API test payload " * 1024
+    servers = LocalTestServers(payload)
+    servers.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="novaidm_ext_api_") as tmp:
+            tmp_path = Path(tmp)
+            cfg_mgr = ConfigManager(tmp_path / "config.json")
+            cfg_mgr.config.download_dir = str(tmp_path / "downloads")
+            cfg_mgr.config.bridge_port = 17989
+            cfg_mgr.config.gpt.enabled = True
+            cfg_mgr.config.gpt.api_key = "sk-test-stream"
+            cfg_mgr.config.gpt.base_url = f"http://127.0.0.1:{servers.gpt_port}/v1"
+            cfg_mgr.config.gpt.model = "gpt-4o-mini"
+            cfg_mgr.save()
+
+            db = TaskDatabase(tmp_path / "novaidm.db")
+            engine = DownloadEngine(cfg_mgr, db)
+            gpt = GPTService(cfg_mgr, engine)
+            bridge = LocalBridgeServer(cfg_mgr, engine, gpt)
+            bridge.start()
+            assert wait_until(lambda: bridge.is_running, timeout=5.0)
+            base = f"http://127.0.0.1:{cfg_mgr.config.bridge_port}"
+            try:
+                with httpx.Client(timeout=15.0, trust_env=False) as client:
+                    # Config GET + PUT
+                    r_cfg = client.get(f"{base}/api/config")
+                    assert r_cfg.status_code == 200
+                    cfg_data = r_cfg.json()
+                    assert cfg_data["gpt_configured"] is True
+                    assert "extension_dir" in cfg_data
+
+                    r_put = client.put(f"{base}/api/config", json={"global_speed_limit_kbps": 1024, "theme": "dark"})
+                    assert r_put.status_code == 200
+                    assert r_put.json()["global_speed_limit_kbps"] == 1024
+                    assert r_put.json()["theme"] == "dark"
+
+                    # Probe endpoint
+                    r_probe = client.post(
+                        f"{base}/api/tasks/probe",
+                        json={"url": f"http://127.0.0.1:{servers.file_port}/sample.bin"},
+                    )
+                    assert r_probe.status_code == 200
+                    probe_data = r_probe.json()
+                    assert probe_data["total_size"] == len(payload)
+                    assert probe_data["supports_range"] is True
+                    assert "magic_bytes" not in probe_data
+
+                    # Download + detail + speed-limit + hash
+                    t = engine.add_task(
+                        url=f"http://127.0.0.1:{servers.file_port}/sample.bin",
+                        filename="api_check.bin",
+                        threads=4,
+                    )
+                    assert wait_until(lambda: t.status == "completed", timeout=15.0)
+                    r_det = client.get(f"{base}/api/tasks/{t.id}")
+                    assert r_det.status_code == 200 and r_det.json()["task"]["id"] == t.id
+
+                    r_lim = client.post(f"{base}/api/tasks/{t.id}/speed-limit", json={"speed_limit_kbps": 512})
+                    assert r_lim.status_code == 200 and r_lim.json()["task"]["speed_limit_kbps"] == 512
+
+                    r_hash = client.post(f"{base}/api/tasks/{t.id}/hash")
+                    assert r_hash.status_code == 200
+                    assert r_hash.json()["sha256"] == servers.sha256
+
+                    # Pause-all / Resume-all / Batch extract
+                    assert client.post(f"{base}/api/tasks/pause-all").status_code == 200
+                    assert client.post(f"{base}/api/tasks/resume-all").status_code == 200
+                    r_ext = client.post(
+                        f"{base}/api/batch/extract",
+                        json={"raw_text": "https://example.com/item_[1-3].zip"},
+                    )
+                    assert r_ext.status_code == 200 and len(r_ext.json()["items"]) == 3
+
+                    # AI test, models, SSE stream & history
+                    assert client.post(f"{base}/api/ai/test", json={}).json()["ok"] is True
+                    assert "gpt-4o-mini" in client.post(f"{base}/api/ai/models", json={}).json()["models"]
+
+                    with client.stream("POST", f"{base}/api/ai/chat/stream", json={"user_text": "查看状态"}) as stream_resp:
+                        assert stream_resp.status_code == 200
+                        events = [
+                            json.loads(line[6:])
+                            for line in stream_resp.iter_lines()
+                            if line.startswith("data: ")
+                        ]
+                    assert any(e.get("type") == "done" and e.get("reply") for e in events), events
+
+                    hist = client.get(f"{base}/api/ai/history").json()["messages"]
+                    assert len(hist) >= 2
+                    assert client.delete(f"{base}/api/ai/history").status_code == 200
+                    assert client.get(f"{base}/api/ai/history").json()["messages"] == []
+                print("[PASS] Extended bridge APIs (config, probe, hash, batch, AI SSE stream & history)")
+            finally:
+                bridge.stop()
+                engine.shutdown()
+    finally:
+        servers.stop()
+
+
 if __name__ == "__main__":
     test_batch_and_categories()
     test_extensionless_media_magic_bytes_and_custom_categories()
     test_dash_dual_track_ffmpeg_mux_via_bridge()
     test_segmented_download_pause_resume_and_bridge()
+    test_extended_bridge_apis()
     test_bridge_startup_and_system_routes()
     test_ui_smoke_offscreen()
     print("\nALL NOVAIDM END-TO-END TESTS PASSED!")

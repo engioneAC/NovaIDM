@@ -1,0 +1,240 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 240 10% 9%;
+    --primary: 240 6% 10%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 240 5% 96%;
+    --secondary-foreground: 240 6% 10%;
+    --muted: 240 5% 95%;
+    --muted-foreground: 240 4% 44%;
+    --accent: 240 5% 94%;
+    --accent-foreground: 240 6% 10%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 6% 90%;
+    --input: 240 6% 87%;
+    --ring: 217 91% 54%;
+    color-scheme: light;
+  }
+
+  .dark {
+    --background: 240 6% 10%;
+    --foreground: 0 0% 96%;
+    --primary: 0 0% 98%;
+    --primary-foreground: 240 6% 10%;
+    --secondary: 240 4% 16%;
+    --secondary-foreground: 0 0% 96%;
+    --muted: 240 4% 16%;
+    --muted-foreground: 240 5% 64%;
+    --accent: 240 4% 18%;
+    --accent-foreground: 0 0% 96%;
+    --destructive: 0 68% 58%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 4% 20%;
+    --input: 240 4% 22%;
+    --ring: 213 94% 62%;
+    color-scheme: dark;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: Inter, "Segoe UI Variable", "Segoe UI", -apple-system, "Microsoft YaHei UI", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Desktop Mica mode: fully transparent outer shell so Windows 11 DWM Mica shows through */
+  html.is-desktop,
+  html.is-desktop body,
+  html.is-desktop #root {
+    background: transparent !important;
+  }
+
+  /* Browser web-console fallback: soft Mica-like ambient backdrop */
+  html:not(.is-desktop) body {
+    background: radial-gradient(1200px 600px at 0% 0%, #eef2f7 0%, #f4f4f6 55%, #eceef2 100%);
+  }
+
+  html.dark:not(.is-desktop) body {
+    background: radial-gradient(1200px 600px at 0% 0%, #1c1e24 0%, #16161a 55%, #121215 100%);
+  }
+}
+
+/* Mica elevated main canvas surface */
+.mica-canvas {
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(0, 0, 0, 0.065);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.03),
+    0 8px 24px -6px rgba(0, 0, 0, 0.06);
+}
+
+.dark .mica-canvas {
+  background: rgba(24, 24, 27, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.28),
+    0 10px 30px -8px rgba(0, 0, 0, 0.45);
+}
+
+/* Elevated modal / popover glass surface */
+.mica-popover {
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.06),
+    0 20px 44px -10px rgba(0, 0, 0, 0.14);
+}
+
+.dark .mica-popover {
+  background: rgba(28, 28, 32, 0.96);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.35),
+    0 24px 54px -12px rgba(0, 0, 0, 0.6);
+}
+
+/* Progress shimmer for active downloads */
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.45),
+    transparent
+  );
+  animation: progress-shimmer 1.8s ease-in-out infinite;
+}
+
+/* Ultra-thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.48);
+}
+
+/* Markdown prose inside AI panel */
+.ai-markdown {
+  font-size: 13px;
+  line-height: 1.62;
+  word-break: break-word;
+}
+
+.ai-markdown p {
+  margin: 0.35rem 0;
+}
+
+.ai-markdown p:first-child {
+  margin-top: 0;
+}
+
+.ai-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.ai-markdown ul,
+.ai-markdown ol {
+  margin: 0.35rem 0;
+  padding-left: 1.2rem;
+}
+
+.ai-markdown ul {
+  list-style: disc;
+}
+
+.ai-markdown ol {
+  list-style: decimal;
+}
+
+.ai-markdown li {
+  margin: 0.15rem 0;
+}
+
+.ai-markdown code {
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  padding: 0.1rem 0.32rem;
+  border-radius: 4px;
+  background: rgba(113, 113, 122, 0.14);
+}
+
+.ai-markdown pre {
+  margin: 0.5rem 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: 8px;
+  overflow-x: auto;
+  background: rgba(24, 24, 27, 0.92);
+  color: #f4f4f5;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ai-markdown pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+
+.ai-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.45rem 0;
+  font-size: 12px;
+}
+
+.ai-markdown th,
+.ai-markdown td {
+  border: 1px solid hsl(var(--border));
+  padding: 0.3rem 0.5rem;
+  text-align: left;
+}
+
+.ai-markdown a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dark .ai-markdown a {
+  color: #60a5fa;
+}

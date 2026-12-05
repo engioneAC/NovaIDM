@@ -1,4 +1,8 @@
-"""NovaIDM - Main entry point for the local Windows desktop application."""
+"""NovaIDM - Main entry point for the local Windows desktop application.
+
+Default: Windows 11 native Mica desktop shell (pywebview Edge WebView2 + React UI).
+Fallback: Pass `--legacy-qt` to launch the classic PyQt5 desktop window.
+"""
 
 from __future__ import annotations
 
@@ -43,8 +47,10 @@ def _release_existing_bridge(config) -> None:
                     continue
                 if identity.get("pid") == os.getpid():
                     continue
-                result = client.post(f"{base}/api/system/shutdown",
-                                     headers={"X-NovaIDM-Token": config.bridge_token})
+                result = client.post(
+                    f"{base}/api/system/shutdown",
+                    headers={"X-NovaIDM-Token": config.bridge_token},
+                )
             except (httpx.HTTPError, ValueError):
                 continue
 
@@ -66,14 +72,7 @@ def _release_existing_bridge(config) -> None:
                 time.sleep(0.1)
 
 
-def main() -> int:
-    # Windows GUI launchers leave both streams unset for the lifetime of the process.
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
-    # Enable HiDPI scaling on Windows before QApplication instantiation
+def _run_legacy_qt(config_manager, engine, gpt_service) -> int:
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 
     from PyQt5.QtCore import Qt
@@ -88,23 +87,12 @@ def main() -> int:
     app.setOrganizationName("NovaIDM")
     app.setQuitOnLastWindowClosed(False)
 
-    # Clean Notion-inspired Windows font stack (Inter / Segoe UI / Microsoft YaHei UI)
     font = QFont("Microsoft YaHei UI", 9)
     font.setStyleStrategy(QFont.PreferAntialias)
     app.setFont(font)
 
-    from core.config import ConfigManager
-    from core.database import TaskDatabase
-    from core.downloader import DownloadEngine
-    from core.gpt_client import GPTService
     from server.bridge import LocalBridgeServer
     from ui.main_window import MainWindow
-
-    config_manager = ConfigManager()
-    _release_existing_bridge(config_manager.config)
-    db = TaskDatabase()
-    engine = DownloadEngine(config_manager, db)
-    gpt_service = GPTService(config_manager, engine)
 
     window = MainWindow(config_manager, engine, gpt_service)
     bridge = LocalBridgeServer(config_manager, engine, gpt_service)
@@ -116,6 +104,46 @@ def main() -> int:
 
     window._shutdown()
     return exit_code
+
+
+def _run_mica_shell(config_manager, engine, gpt_service) -> int:
+    from desktop_shell import MicaDesktopShell
+    from server.bridge import LocalBridgeServer
+
+    bridge = LocalBridgeServer(config_manager, engine, gpt_service)
+    shell = MicaDesktopShell(APP_ROOT, config_manager, engine, gpt_service, bridge)
+    return shell.run()
+
+
+def main() -> int:
+    # Windows GUI launchers leave both streams unset for the lifetime of the process.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    legacy_qt = "--legacy-qt" in sys.argv
+
+    from core.config import ConfigManager
+    from core.database import TaskDatabase
+    from core.downloader import DownloadEngine
+    from core.gpt_client import GPTService
+
+    config_manager = ConfigManager()
+    _release_existing_bridge(config_manager.config)
+    db = TaskDatabase()
+    engine = DownloadEngine(config_manager, db)
+    gpt_service = GPTService(config_manager, engine)
+
+    if not legacy_qt:
+        try:
+            import webview  # noqa: F401
+
+            return _run_mica_shell(config_manager, engine, gpt_service)
+        except ImportError:
+            pass
+
+    return _run_legacy_qt(config_manager, engine, gpt_service)
 
 
 if __name__ == "__main__":

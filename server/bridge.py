@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import asdict
 from ipaddress import ip_address
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -20,20 +27,22 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.background import BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import HTTPConnection
 
 # The desktop launcher imports server and core as top-level packages.
 if __package__ == "server":
-    from core.categories import infer_filename_from_headers_or_url, sanitize_filename
-    from core.config import ConfigManager
-    from core.downloader import DownloadEngine
+    from core.batch import extract_urls_from_text, grab_links_from_webpage
+    from core.categories import detect_category, infer_filename_from_headers_or_url, sanitize_filename
+    from core.config import CategoryRule, ConfigManager, GPTConfig, _DEFAULT_INTERCEPT_EXTENSIONS
+    from core.downloader import DownloadEngine, compute_file_hashes, find_ffmpeg
     from core.gpt_client import GPTService, GPTServiceError
 else:
-    from ..core.categories import infer_filename_from_headers_or_url, sanitize_filename
-    from ..core.config import ConfigManager
-    from ..core.downloader import DownloadEngine
+    from ..core.batch import extract_urls_from_text, grab_links_from_webpage
+    from ..core.categories import detect_category, infer_filename_from_headers_or_url, sanitize_filename
+    from ..core.config import CategoryRule, ConfigManager, GPTConfig, _DEFAULT_INTERCEPT_EXTENSIONS
+    from ..core.downloader import DownloadEngine, compute_file_hashes, find_ffmpeg
     from ..core.gpt_client import GPTService, GPTServiceError
 
 
@@ -76,8 +85,92 @@ class _DownloadRequest(_DownloadItem):
     save_dir: str | None = None
     category: str | None = None
     threads: int | None = None
+    speed_limit_kbps: int | None = Field(default=None, ge=0)
+    schedule_at: str | None = None
+    ai_risk_note: str | None = None
+    extra_headers: Dict[str, str] | None = None
     auto_start: bool | None = None
     show_dialog: bool | None = None
+
+
+class _ProbeRequest(BaseModel):
+    url: str
+    referer: str = ""
+    cookies: str = ""
+    user_agent: str = ""
+    extra_headers: Dict[str, str] | None = None
+
+
+class _SpeedLimitRequest(BaseModel):
+    speed_limit_kbps: int = Field(ge=0)
+
+
+class _ScheduleRequest(BaseModel):
+    schedule_at: str = ""
+
+
+class _TaskRenameRequest(BaseModel):
+    filename: str
+    category: str = ""
+
+
+class _GrabWebpageRequest(BaseModel):
+    url: str
+    extensions: List[str] = Field(default_factory=list)
+
+
+class _GPTDraftRequest(BaseModel):
+    enabled: bool | None = None
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+    timeout: int | None = None
+    auto_ai_rename: bool | None = None
+    system_prompt: str | None = None
+
+
+def _app_base_dir() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parents[1]
+
+
+def _web_dist_dir() -> Path:
+    return _app_base_dir() / "web" / "dist"
+
+
+def _open_local_path(path: Path) -> None:
+    if not path.exists():
+        raise HTTPException(404, f"路径不存在：{path}")
+    try:
+        if os.name == "nt":
+            os.startfile(str(path.resolve()))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path.resolve())])
+        else:
+            subprocess.Popen(["xdg-open", str(path.resolve())])
+    except OSError as exc:
+        raise HTTPException(500, f"无法打开路径：{exc}") from exc
+
+
+def _reveal_local_path(file_path: Path, save_dir: Path) -> None:
+    target = file_path if file_path.exists() else save_dir
+    if not target.exists():
+        raise HTTPException(404, f"路径不存在：{target}")
+    try:
+        if os.name == "nt":
+            if file_path.exists():
+                subprocess.Popen(["explorer", "/select,", str(file_path.resolve())])
+            else:
+                os.startfile(str(save_dir.resolve()))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(target.resolve())])
+        else:
+            subprocess.Popen(["xdg-open", str(save_dir.resolve())])
+    except OSError as exc:
+        raise HTTPException(500, f"无法在文件管理器中定位：{exc}") from exc
 
 
 class _BatchRequest(BaseModel):
@@ -169,6 +262,8 @@ class LocalBridgeServer:
             tuple[int | str | None, str], tuple[float, Dict[str, Dict[str, Any]]]
         ] = OrderedDict()
         self._subscribers: set[asyncio.Queue[Dict[str, Any]]] = set()
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._task_speed_histories: Dict[str, deque[float]] = {}
         self.app = FastAPI(title="NovaIDM", version="1.0.0", lifespan=self._lifespan,
                            docs_url=None, redoc_url=None, openapi_url=None)
         self._register_routes()
@@ -258,8 +353,10 @@ class LocalBridgeServer:
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
+        self._ws_loop = loop
 
         def on_event(event: str, payload: Dict[str, Any]) -> None:
+            self._record_speed_sample(event, payload)
             loop.call_soon_threadsafe(self._broadcast, {"event": event, "data": payload})
 
         self.engine.add_listener(on_event)
@@ -267,13 +364,49 @@ class LocalBridgeServer:
             yield
         finally:
             self.engine.remove_listener(on_event)
+            self._ws_loop = None
             self._subscribers.clear()
 
+    def _record_speed_sample(self, event: str, payload: Dict[str, Any]) -> None:
+        if event == "task_deleted":
+            self._task_speed_histories.pop(str(payload.get("id") or ""), None)
+            return
+        if event == "stats_tick":
+            for task in self.engine.get_all_tasks():
+                if task.status in _ACTIVE:
+                    self._task_speed_histories.setdefault(task.id, deque(maxlen=60)).append(float(task.speed))
+                elif task.id in self._task_speed_histories and self._task_speed_histories[task.id][-1] != 0.0:
+                    self._task_speed_histories[task.id].append(0.0)
+        elif event in ("task_progress", "task_updated") and payload.get("id"):
+            tid = str(payload["id"])
+            status = payload.get("status", "")
+            speed = float(payload.get("speed") or 0.0)
+            if status in _ACTIVE:
+                self._task_speed_histories.setdefault(tid, deque(maxlen=60)).append(speed)
+
+    def broadcast_event(self, event: str, data: Dict[str, Any]) -> None:
+        """Thread-safe broadcast of custom UI/shell events over /ws/events."""
+        message = {"event": event, "data": data}
+        loop = self._ws_loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(self._broadcast, message)
+                return
+            except RuntimeError:
+                pass
+        self._broadcast(message)
+
     def _broadcast(self, event: Dict[str, Any]) -> None:
-        for queue in self._subscribers:
+        for queue in tuple(self._subscribers):
             if queue.full():
-                queue.get_nowait()
-            queue.put_nowait(event)
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
 
     async def _websocket(self, socket: WebSocket) -> None:
         if self._authorization_error(socket):
@@ -360,13 +493,40 @@ class LocalBridgeServer:
             return JSONResponse({"detail": str(error)}, status_code=502 if self.gpt_service.is_configured() else 503)
 
         @app.get("/", response_class=HTMLResponse)
-        def console() -> HTMLResponse:
+        def console() -> Response:
+            dist_index = _web_dist_dir() / "index.html"
+            if dist_index.is_file():
+                return HTMLResponse(
+                    dist_index.read_text(encoding="utf-8"),
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Content-Security-Policy": (
+                            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                            "script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                            "font-src 'self' data:; connect-src 'self' ws: wss:; "
+                            "base-uri 'self'; frame-ancestors 'none'"
+                        ),
+                    },
+                )
             return HTMLResponse(_CONSOLE, headers={
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
                                            "script-src 'unsafe-inline'; connect-src 'self' ws: wss:; "
                                            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
             })
+
+        @app.get("/assets/{asset_path:path}")
+        def web_assets(asset_path: str) -> Response:
+            base = (_web_dist_dir() / "assets").resolve()
+            target = (base / asset_path).resolve()
+            try:
+                target.relative_to(base)
+            except ValueError as exc:
+                raise HTTPException(404, "资源不存在。") from exc
+            if not target.is_file():
+                raise HTTPException(404, "资源不存在。")
+            media_type, _ = mimetypes.guess_type(str(target))
+            return FileResponse(target, media_type=media_type or "application/octet-stream")
 
         @app.get("/api/ping")
         def ping() -> Dict[str, Any]:
@@ -403,6 +563,233 @@ class LocalBridgeServer:
             return {"tasks": [task.to_dict() for task in self.engine.get_all_tasks()],
                     "total_speed": float(self.engine.get_total_speed())}
 
+        @app.post("/api/tasks/pause-all")
+        def pause_all() -> Dict[str, Any]:
+            return {"status": "ok", "count": int(self.engine.pause_all())}
+
+        @app.post("/api/tasks/resume-all")
+        def resume_all() -> Dict[str, Any]:
+            return {"status": "ok", "count": int(self.engine.resume_all())}
+
+        @app.post("/api/tasks/probe")
+        async def probe_task(payload: _ProbeRequest) -> Dict[str, Any]:
+            url = payload.url.strip()
+            if not _is_http_url(url):
+                raise HTTPException(422, "需要有效的 HTTP 或 HTTPS 下载链接。")
+            info = await self.engine.probe_url(
+                url,
+                referer=payload.referer.strip(),
+                cookies=payload.cookies.strip(),
+                user_agent=payload.user_agent.strip(),
+                extra_headers=payload.extra_headers,
+            )
+            info.pop("magic_bytes", None)
+            category = info.get("category") or "General"
+            try:
+                info["save_dir"] = self.config_manager.config.get_save_dir_for_category(category)
+            except OSError:
+                info["save_dir"] = self.config_manager.config.download_dir
+            return info
+
+        @app.get("/api/tasks/{task_id}")
+        def task_detail(task_id: str) -> Dict[str, Any]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            history = list(self._task_speed_histories.get(task_id, ()))
+            if not history and task.speed > 0:
+                history = [float(task.speed)]
+            return {
+                "task": task.to_dict(),
+                "speed_history": history,
+                "global_speed_history": [
+                    {"ts": ts, "speed": spd} for ts, spd in self.engine.get_speed_history()[-60:]
+                ],
+            }
+
+        @app.post("/api/tasks/{task_id}/speed-limit")
+        def task_speed_limit(task_id: str, payload: _SpeedLimitRequest) -> Dict[str, Any]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            self.engine.set_task_speed_limit(task_id, payload.speed_limit_kbps)
+            return {"status": "ok", "task": task.to_dict()}
+
+        @app.post("/api/tasks/{task_id}/schedule")
+        def task_schedule(task_id: str, payload: _ScheduleRequest) -> Dict[str, Any]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            if task.status in _ACTIVE or task.status == "completed":
+                raise HTTPException(409, "活动或已完成任务无法修改计划时间。")
+            schedule_at = payload.schedule_at.strip()
+            task.schedule_at = schedule_at
+            task.status = "scheduled" if schedule_at else "paused"
+            self.engine.db.upsert_task(task)
+            self.engine._emit("task_updated", task.to_dict())
+            return {"status": "ok", "task": task.to_dict()}
+
+        @app.post("/api/tasks/{task_id}/rename")
+        def task_rename(task_id: str, payload: _TaskRenameRequest) -> Dict[str, Any]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            if task.status in _ACTIVE or task.status == "queued":
+                raise HTTPException(409, "请先暂停任务后再重命名。")
+            new_name = sanitize_filename(payload.filename.strip())
+            if not new_name:
+                raise HTTPException(422, "文件名不能为空。")
+            if not self.engine.rename_task_file(task_id, new_name, payload.category.strip()):
+                raise HTTPException(409, "无法重命名任务（目标文件名可能已存在）。")
+            return {"status": "ok", "task": task.to_dict()}
+
+        @app.post("/api/tasks/{task_id}/hash")
+        async def task_hash(task_id: str) -> Dict[str, Any]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            if task.status != "completed" or not task.file_path.exists():
+                raise HTTPException(409, "仅支持计算已完成且存在本地文件的任务校验和。")
+            hashes = await asyncio.to_thread(compute_file_hashes, task.file_path)
+            task.md5 = hashes["md5"]
+            task.sha256 = hashes["sha256"]
+            self.engine.db.upsert_task(task)
+            self.engine._emit("task_updated", task.to_dict())
+            return {"status": "ok", **hashes}
+
+        @app.post("/api/tasks/{task_id}/open")
+        def task_open(task_id: str) -> Dict[str, str]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            if task.status != "completed":
+                raise HTTPException(409, "任务尚未完成。")
+            _open_local_path(task.file_path)
+            return {"status": "ok"}
+
+        @app.post("/api/tasks/{task_id}/reveal")
+        def task_reveal(task_id: str) -> Dict[str, str]:
+            task = self.engine.get_task(task_id)
+            if task is None:
+                raise HTTPException(404, "未找到任务。")
+            _reveal_local_path(task.file_path, Path(task.save_dir))
+            return {"status": "ok"}
+
+        @app.post("/api/queue/start")
+        async def queue_start() -> Dict[str, Any]:
+            count = 0
+            for task in self.engine.get_all_tasks():
+                if task.status == "paused":
+                    task.status = "scheduled" if task.schedule_at else "queued"
+                    self.engine.db.upsert_task(task)
+                    self.engine._emit("task_updated", task.to_dict())
+                    count += 1
+            self.engine.submit_coro(self.engine._dispatch_queue())
+            return {"status": "ok", "count": count}
+
+        @app.post("/api/queue/stop")
+        def queue_stop() -> Dict[str, Any]:
+            tasks_list = self.engine.get_all_tasks()
+            waiting = [t.id for t in tasks_list if t.status in ("queued", "scheduled")]
+            active = [t.id for t in tasks_list if t.status in _ACTIVE]
+            for tid in waiting + active:
+                self.engine.pause_task(tid)
+            return {"status": "ok", "count": len(waiting) + len(active)}
+
+        def _serialize_config() -> Dict[str, Any]:
+            cfg = self.config_manager.config
+            data = asdict(cfg)
+            data["ffmpeg_detected"] = find_ffmpeg(cfg.ffmpeg_path) or ""
+            data["extension_dir"] = str(_app_base_dir() / "extension")
+            data["gpt_configured"] = self.gpt_service.is_configured()
+            data["default_intercept_extensions"] = _DEFAULT_INTERCEPT_EXTENSIONS.split()
+            return data
+
+        @app.get("/api/config")
+        def get_config() -> Dict[str, Any]:
+            return _serialize_config()
+
+        @app.put("/api/config")
+        async def update_config(request: Request) -> Dict[str, Any]:
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(422, "无效的 JSON 配置。") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(422, "配置内容必须是 JSON 对象。")
+            old = self.config_manager.config
+            cfg = deepcopy(old)
+
+            gpt_raw = body.get("gpt")
+            if isinstance(gpt_raw, dict):
+                base_url = str(gpt_raw.get("base_url", cfg.gpt.base_url) or "").strip()
+                if base_url and not _is_http_url(base_url):
+                    raise HTTPException(422, "请输入有效的 GPT Base URL。")
+                for k, v in gpt_raw.items():
+                    if k in GPTConfig.__dataclass_fields__:
+                        setattr(cfg.gpt, k, v)
+                cfg.gpt.base_url = base_url
+
+            cats_raw = body.get("categories")
+            if isinstance(cats_raw, list):
+                new_rules: List[CategoryRule] = []
+                for entry in cats_raw:
+                    if not isinstance(entry, dict) or not entry.get("key"):
+                        continue
+                    key = str(entry["key"]).strip()
+                    save_dir = str(entry.get("save_dir") or "").strip()
+                    if not save_dir:
+                        raise HTTPException(422, f"分类「{entry.get('name') or key}」的保存目录不能为空。")
+                    prev = old.get_category_rule(key)
+                    new_rules.append(CategoryRule(
+                        key=key,
+                        name=str(entry.get("name") or key).strip(),
+                        extensions=" ".join(
+                            ext.lstrip(".") for ext in re.split(r"[,，\s]+", str(entry.get("extensions") or "").lower()) if ext.lstrip(".")
+                        ),
+                        save_dir=save_dir,
+                        use_last_save_dir=bool(entry.get("use_last_save_dir", False)),
+                        last_save_dir=prev.last_save_dir if prev else str(entry.get("last_save_dir") or ""),
+                        builtin=bool(entry.get("builtin", prev.builtin if prev else False)),
+                    ))
+                if new_rules:
+                    cfg.categories = new_rules
+                    cfg.category_dirs = {r.key: r.save_dir for r in new_rules}
+
+            scalar_keys = (
+                "download_dir", "default_threads", "max_concurrent_downloads",
+                "global_speed_limit_kbps", "retry_count", "retry_delay_sec",
+                "connect_timeout_sec", "user_agent", "proxy_url",
+                "clipboard_monitor", "minimize_to_tray", "show_notifications",
+                "auto_categorize_folders", "theme", "bridge_port",
+                "show_dialog_on_browser_capture", "ffmpeg_path", "temp_dir",
+                "use_server_timestamp", "duplicate_file_action",
+                "play_sound_on_complete", "complete_sound_path",
+                "min_intercept_size_mb",
+            )
+            for key in scalar_keys:
+                if key in body and body[key] is not None:
+                    setattr(cfg, key, body[key])
+
+            if "intercept_extensions" in body and isinstance(body["intercept_extensions"], list):
+                cfg.intercept_extensions = list(dict.fromkeys(
+                    str(ext).strip().lower().lstrip(".") for ext in body["intercept_extensions"] if str(ext).strip()
+                ))
+            if "excluded_domains" in body and isinstance(body["excluded_domains"], list):
+                cfg.excluded_domains = list(dict.fromkeys(
+                    str(d).strip().lower() for d in body["excluded_domains"] if str(d).strip()
+                ))
+            if not str(cfg.download_dir or "").strip():
+                raise HTTPException(422, "默认保存目录不能为空。")
+
+            try:
+                self.config_manager.save(cfg)
+            except OSError as exc:
+                self.config_manager.config = old
+                raise HTTPException(500, f"无法保存配置：{exc}") from exc
+            self.engine.apply_config_updates()
+            return _serialize_config()
+
         @app.get("/api/config/extension")
         def extension_config() -> Dict[str, Any]:
             config = self.config_manager.config
@@ -413,13 +800,46 @@ class LocalBridgeServer:
                 "show_dialog": config.show_dialog_on_browser_capture,
             }
 
+        @app.post("/api/batch/extract")
+        def batch_extract(payload: _ExtractRequest) -> Dict[str, Any]:
+            try:
+                urls = extract_urls_from_text(payload.raw_text)
+            except ValueError as exc:
+                raise HTTPException(422, f"无法展开通配符：{exc}") from exc
+            items = []
+            for url in urls:
+                if not _is_http_url(url):
+                    continue
+                fname = infer_filename_from_headers_or_url(url)
+                cat = self.config_manager.config.detect_category_for_file(filename=fname, url=url)
+                items.append({"url": url, "filename": fname, "category": cat})
+            return {"items": items}
+
+        @app.post("/api/batch/grab-webpage")
+        async def batch_grab_webpage(payload: _GrabWebpageRequest) -> Dict[str, Any]:
+            url = payload.url.strip()
+            if not _is_http_url(url):
+                raise HTTPException(422, "请输入有效的 HTTP 或 HTTPS 网页链接。")
+            cfg = self.config_manager.config
+            try:
+                items = await grab_links_from_webpage(
+                    url, user_agent=cfg.user_agent, proxy=cfg.proxy_url,
+                    extensions_filter=payload.extensions or None,
+                )
+            except Exception as exc:
+                raise HTTPException(502, f"抓取网页失败：{exc}") from exc
+            return {"items": items}
+
         @app.post("/api/downloads")
         def add_download(download: _DownloadRequest) -> Dict[str, Any]:
             data = download.engine_args()
             show_dialog = data.pop("show_dialog", self.config_manager.config.show_dialog_on_browser_capture)
             callback = self.on_browser_download_request
-            if show_dialog and callback is not None:
-                callback({**data, "ext": download.ext, "show_dialog": True})
+            if show_dialog and (callback is not None or self._subscribers):
+                dialog_payload = {**data, "ext": download.ext, "show_dialog": True}
+                if callback is not None:
+                    callback(dialog_payload)
+                self.broadcast_event("browser_download_requested", dialog_payload)
                 return {"status": "dialog_opened", "url": data["url"]}
             task = self.engine.add_task(**data)
             return {"status": "added", "task": task.to_dict()}
@@ -473,12 +893,98 @@ class LocalBridgeServer:
         async def extract(payload: _ExtractRequest) -> Dict[str, Any]:
             return await self.gpt_service.extract_and_audit_urls(payload.raw_text)
 
+        def _draft_gpt_service(draft: _GPTDraftRequest | None) -> GPTService:
+            if draft is None:
+                return self.gpt_service
+            overrides = draft.model_dump(exclude_none=True)
+            if not overrides:
+                return self.gpt_service
+            cfg = deepcopy(self.config_manager.config)
+            for k, v in overrides.items():
+                if k in GPTConfig.__dataclass_fields__:
+                    setattr(cfg.gpt, k, v)
+            cfg.gpt.enabled = True
+            return type(self.gpt_service)(SimpleNamespace(config=cfg), self.engine)
+
+        @app.post("/api/ai/test")
+        async def ai_test(payload: _GPTDraftRequest | None = None) -> Dict[str, Any]:
+            return await _draft_gpt_service(payload).test_connection()
+
+        @app.post("/api/ai/models")
+        async def ai_models(payload: _GPTDraftRequest | None = None) -> Dict[str, Any]:
+            models = await _draft_gpt_service(payload).list_models()
+            return {"models": models}
+
+        @app.post("/api/ai/summarize/{task_id}")
+        async def ai_summarize(task_id: str) -> Dict[str, Any]:
+            return await self.gpt_service.summarize_downloaded_file(task_id)
+
+        @app.get("/api/ai/history")
+        def ai_history() -> Dict[str, Any]:
+            return {"messages": self.engine.db.get_ai_messages(limit=80)}
+
+        @app.delete("/api/ai/history")
+        def ai_clear_history() -> Dict[str, str]:
+            self.engine.db.clear_ai_messages()
+            return {"status": "ok"}
+
         @app.post("/api/ai/chat")
         async def chat(payload: _ChatRequest) -> Dict[str, Any]:
             message = (payload.user_text or payload.message or "").strip()
             if not message:
                 raise HTTPException(422, "请输入消息。")
             return await self.gpt_service.assistant_turn(message, payload.history, payload.selected_task_id or "")
+
+        @app.post("/api/ai/chat/stream")
+        async def chat_stream(payload: _ChatRequest) -> StreamingResponse:
+            message = (payload.user_text or payload.message or "").strip()
+            if not message:
+                raise HTTPException(422, "请输入消息。")
+
+            async def event_generator() -> AsyncIterator[str]:
+                queue: asyncio.Queue[Dict[str, Any] | None] = asyncio.Queue()
+                self.engine.db.add_ai_message("user", message)
+
+                def on_chunk(text: str) -> None:
+                    if text:
+                        queue.put_nowait({"type": "delta", "content": text})
+
+                async def run_turn() -> None:
+                    try:
+                        result = await self.gpt_service.assistant_turn(
+                            message,
+                            payload.history,
+                            payload.selected_task_id or "",
+                            on_chunk=on_chunk,
+                        )
+                        reply = str(result.get("reply") or "")
+                        actions = result.get("actions_executed") or []
+                        if reply:
+                            self.engine.db.add_ai_message("assistant", reply)
+                        for action in actions:
+                            self.engine.db.add_ai_message("action", json.dumps(action, ensure_ascii=False))
+                        queue.put_nowait({"type": "done", "reply": reply, "actions_executed": actions})
+                    except Exception as exc:
+                        queue.put_nowait({"type": "error", "detail": str(exc)})
+                    finally:
+                        queue.put_nowait(None)
+
+                worker = asyncio.create_task(run_turn())
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                finally:
+                    if not worker.done():
+                        worker.cancel()
+
+            return StreamingResponse(
+                event_generator(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         app.add_api_websocket_route("/ws/events", self._websocket)
 

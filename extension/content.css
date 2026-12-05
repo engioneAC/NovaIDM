@@ -1,4 +1,4 @@
-/* Notion-inspired floating video download bar (Shadow DOM isolated) */
+/* Mica × Linear/Arc compact floating video download bar (Shadow DOM isolated) */
 :host {
   all: initial !important;
   position: fixed !important;
@@ -17,8 +17,8 @@
   left: 16px;
   width: max-content;
   max-width: min(440px, calc(100vw - 16px));
-  color: #111110;
-  font: 13px/1.4 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color: #18181b;
+  font: 13px/1.4 Inter, "Segoe UI Variable", "Segoe UI", -apple-system, "Microsoft YaHei UI", sans-serif;
   pointer-events: auto;
   color-scheme: light;
   direction: ltr;
@@ -39,13 +39,13 @@
 
 :host .nova-bar,
 :host .nova-dropdown {
-  background: #ffffff;
-  border: 1px solid #e6e6e6;
-  border-radius: 12px;
+  background: rgba(255, 255, 255, .94);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(24, 24, 27, .09);
+  border-radius: 10px;
   box-shadow:
-    0 0.5px 1.5px rgba(0, 0, 0, .04),
-    0 4px 14px rgba(0, 0, 0, .07),
-    0 14px 36px rgba(0, 0, 0, .06);
+    0 1px 2px rgba(0, 0, 0, .04),
+    0 8px 24px -6px rgba(0, 0, 0, .12);
 }
 
 :host .nova-bar {
@@ -54,7 +54,7 @@
   gap: 4px;
   min-height: 28px;
   padding: 2px 4px 2px 5px;
-  border-radius: 9999px;
+  border-radius: 8px;
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -76,15 +76,15 @@
   width: 14px;
   height: 20px;
   padding: 0;
-  border-radius: 5px;
-  color: #a39e98;
+  border-radius: 4px;
+  color: #a1a1aa;
   cursor: grab;
   flex-shrink: 0;
 }
 
 :host .nova-drag:hover {
-  background: #f6f5f4;
-  color: #615d59;
+  background: rgba(24, 24, 27, .05);
+  color: #52525b;
 }
 
 :host .nova-panel.nova-dragging .nova-drag,
@@ -101,7 +101,7 @@
 
 :host button {
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   color: inherit;
   background: transparent;
   font: inherit;
@@ -110,37 +110,38 @@
 }
 
 :host button:focus-visible {
-  outline: 2px solid #0075de;
+  outline: 2px solid rgba(37, 99, 235, .5);
   outline-offset: 2px;
 }
 
 :host button:disabled {
-  opacity: .52;
+  opacity: .48;
   cursor: default;
 }
 
 :host .nova-toggle {
   padding: 3px 9px;
-  border-radius: 9999px;
+  border-radius: 6px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.35;
-  background: #0075de;
-  color: #ffffff;
+  background: #18181b;
+  color: #fafafa;
   font-variant-numeric: tabular-nums;
 }
 
 :host .nova-ai {
-  padding: 5px 12px;
-  border-radius: 9999px;
-  font-weight: 600;
-  background: #0075de;
-  color: #ffffff;
+  padding: 5px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: #18181b;
+  color: #fafafa;
 }
 
 :host .nova-toggle:hover,
 :host .nova-ai:enabled:hover {
-  background: #005bab;
+  background: #27272a;
 }
 
 :host .nova-actions {
@@ -151,31 +152,32 @@
 
 :host .nova-all {
   padding: 5px 10px;
-  border: 1px solid #e6e6e6;
+  border: 1px solid rgba(24, 24, 27, .09);
+  font-size: 12px;
   font-weight: 500;
-  background: #f6f5f4;
-  color: #31302e;
+  background: rgba(24, 24, 27, .04);
+  color: #27272a;
 }
 
 :host .nova-all:enabled:hover {
-  background: #ecebe8;
-  color: #111110;
+  background: rgba(24, 24, 27, .08);
+  color: #18181b;
 }
 
 :host .nova-close {
   width: 20px;
   height: 20px;
   padding: 0;
-  border-radius: 9999px;
-  color: #a39e98;
+  border-radius: 5px;
+  color: #a1a1aa;
   font-size: 15px;
   line-height: 18px;
   text-align: center;
 }
 
 :host .nova-close:hover {
-  background: #efeeec;
-  color: #111110;
+  background: rgba(24, 24, 27, .06);
+  color: #18181b;
 }
 
 :host .nova-dropdown {
@@ -185,11 +187,12 @@
   margin-top: 6px;
   padding: 10px;
   overflow: auto;
+  border-radius: 12px;
 }
 
 :host .nova-status {
   margin: 7px 2px;
-  color: #615d59;
+  color: #71717a;
   font-size: 12px;
   overflow-wrap: anywhere;
 }
@@ -200,7 +203,7 @@
 
 :host .nova-list {
   display: grid;
-  gap: 5px;
+  gap: 4px;
   padding: 0;
   margin: 8px 0 0;
   list-style: none;
@@ -213,21 +216,21 @@
   align-items: center;
   width: 100%;
   padding: 7px 8px;
-  border: 1px solid #ecebe8;
+  border: 1px solid rgba(24, 24, 27, .06);
   border-radius: 8px;
   text-align: start;
-  background: #f6f5f4;
-  color: #111110;
+  background: rgba(24, 24, 27, .025);
+  color: #18181b;
 }
 
 :host .nova-stream:hover {
-  background: #efeeec;
-  border-color: #dddddd;
+  background: rgba(24, 24, 27, .055);
+  border-color: rgba(24, 24, 27, .1);
 }
 
 :host .nova-recommended {
-  background: #edf5fd;
-  border-color: #c2dff9;
+  background: rgba(37, 99, 235, .08);
+  border-color: rgba(37, 99, 235, .24);
 }
 
 :host .nova-badges {
@@ -239,32 +242,32 @@
 
 :host .nova-type {
   border-radius: 4px;
-  padding: 2px 6px;
-  background: #ecebe8;
-  color: #31302e;
+  padding: 2px 5px;
+  background: rgba(24, 24, 27, .06);
+  color: #3f3f46;
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
-:host .nova-type[data-format="MP4"] { background: #eaf4fd; color: #0b5394; }
-:host .nova-type[data-format="FLV"] { background: #fdf1e8; color: #793400; }
+:host .nova-type[data-format="MP4"] { background: rgba(37, 99, 235, .1); color: #1d4ed8; }
+:host .nova-type[data-format="FLV"] { background: rgba(217, 119, 6, .12); color: #b45309; }
 :host .nova-type:is([data-format="M3U8"], [data-format="HLS"], [data-format="DASH"]) {
-  background: #f5effd;
-  color: #391c57;
+  background: rgba(99, 102, 241, .12);
+  color: #4338ca;
 }
 :host .nova-type:is([data-format="WEBM"], [data-format="MKV"]) {
-  background: #e9f6f5;
-  color: #175c59;
+  background: rgba(13, 148, 136, .12);
+  color: #0f766e;
 }
 :host .nova-type:is([data-format="MP3"], [data-format="M4A"]) {
-  background: #fdf0f7;
-  color: #8c1d5a;
+  background: rgba(24, 24, 27, .07);
+  color: #3f3f46;
 }
 
-:host .nova-type.nova-quality { background: #f5effd; color: #391c57; }
-:host .nova-type.nova-mux { background: #e9f6f5; color: #175c59; }
-:host .nova-type.nova-active { background: #eaf7ec; color: #136c25; }
-:host .nova-type.nova-prefetch { background: #f2f1ef; color: #615d59; }
+:host .nova-type.nova-quality { background: rgba(24, 24, 27, .08); color: #18181b; }
+:host .nova-type.nova-mux { background: rgba(37, 99, 235, .1); color: #1d4ed8; }
+:host .nova-type.nova-active { background: rgba(16, 185, 129, .12); color: #047857; }
+:host .nova-type.nova-prefetch { background: rgba(24, 24, 27, .05); color: #71717a; }
 
 :host .nova-filename {
   overflow: hidden;
@@ -274,7 +277,7 @@
 }
 
 :host .nova-size {
-  color: #615d59;
+  color: #71717a;
   white-space: nowrap;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;

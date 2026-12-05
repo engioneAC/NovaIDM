@@ -6,6 +6,9 @@ python -m PyInstaller --noconfirm --windowed --name "NovaIDM" ^
   --icon "assets\icon.ico" ^
   --add-data "assets;assets" ^
   --add-data "extension;extension" ^
+  --add-data "web\dist;web\dist" ^
+  --hidden-import "webview" ^
+  --hidden-import "pystray" ^
   --hidden-import "uvicorn.logging" ^
   --hidden-import "uvicorn.loops" ^
   --hidden-import "uvicorn.loops.auto" ^
