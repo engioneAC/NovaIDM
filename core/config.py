@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,8 +27,11 @@ _DEFAULT_INTERCEPT_EXTENSIONS = (
 
 
 def get_app_data_dir() -> Path:
-    """Return persistent local data directory inside the project."""
-    base = Path(__file__).resolve().parent.parent / "data"
+    """Return persistent local data directory next to the executable or project root."""
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent / "data"
+    else:
+        base = Path(__file__).resolve().parent.parent / "data"
     base.mkdir(parents=True, exist_ok=True)
     return base
 

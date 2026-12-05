@@ -79,7 +79,7 @@ interface DownloadFormProps {
   onCancel: () => void;
   onCreated: (task: DownloadTask, autoStart: boolean) => void;
   onNotify: (msg: string) => void;
-  popupPreference?: React.ReactNode;
+  standalone?: boolean;
 }
 
 export function DownloadForm({
@@ -89,7 +89,7 @@ export function DownloadForm({
   prefill,
   onCreated,
   onNotify,
-  popupPreference,
+  standalone = false,
 }: DownloadFormProps) {
   const [url, setUrl] = useState("");
   const [filename, setFilename] = useState("");
@@ -273,8 +273,8 @@ export function DownloadForm({
 
   return (
     <>
-      <div className={popupPreference
-        ? "min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-2.5"
+      <div className={standalone
+        ? "min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-3.5"
         : "min-h-0 max-h-[70vh] space-y-3.5 overflow-y-auto px-5 py-4"}>
         {hasDash && (
           <div className="rounded-lg border border-blue-500/20 bg-blue-500/[0.07] px-3 py-2 text-[12px] text-blue-700 dark:text-blue-300">
@@ -285,7 +285,7 @@ export function DownloadForm({
         <div className="space-y-1.5">
           <label className="text-[12px] font-medium text-muted-foreground">下载链接</label>
           <Input
-            autoFocus={!popupPreference}
+            autoFocus={!standalone}
             value={url}
             onChange={(e) => {
               const next = e.target.value;
@@ -441,28 +441,25 @@ export function DownloadForm({
         </div>
       </div>
 
-      <div className="shrink-0 border-t border-black/[0.06] bg-black/[0.02] px-4 py-2 dark:border-white/[0.07] dark:bg-white/[0.025]">
-        {popupPreference}
-        <div className="flex items-center justify-end gap-2">
-          <Button variant="ghost" disabled={submitting} onClick={onCancel}>
-            取消
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={!validUrl || submitting}
-            onClick={() => handleSubmit(false)}
-          >
-            稍后下载
-          </Button>
-          <Button
-            variant="primary"
-            disabled={!validUrl || submitting}
-            onClick={() => handleSubmit(true)}
-          >
-            {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            立即下载
-          </Button>
-        </div>
+      <div className="flex shrink-0 items-center justify-end gap-2 border-t border-black/[0.06] bg-black/[0.02] px-5 py-3 dark:border-white/[0.07] dark:bg-white/[0.025]">
+        <Button variant="ghost" disabled={submitting} onClick={onCancel}>
+          取消
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={!validUrl || submitting}
+          onClick={() => handleSubmit(false)}
+        >
+          稍后下载
+        </Button>
+        <Button
+          variant="primary"
+          disabled={!validUrl || submitting}
+          onClick={() => handleSubmit(true)}
+        >
+          {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          立即下载
+        </Button>
       </div>
     </>
   );

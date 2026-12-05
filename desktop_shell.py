@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from core.categories import EXT_TO_CATEGORY
+from core.config import get_app_data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +305,10 @@ class DesktopApi:
         return False
 
     def open_extension_dir(self) -> bool:
+        if getattr(sys, "frozen", False):
+            portable = Path(sys.executable).resolve().parent / "extension"
+            if portable.is_dir():
+                return self.open_path(str(portable))
         return self.open_path(str(self._shell.app_root / "extension"))
 
     def get_clipboard(self) -> str:
@@ -698,7 +703,7 @@ class MicaDesktopShell:
         finally:
             self.engine.shutdown()
 
-    def run(self) -> int:
+    def run(self, on_bridge_ready: Optional[Callable[[], None]] = None) -> int:
         import webview
 
         # Attach callbacks to bridge before starting it
@@ -711,6 +716,8 @@ class MicaDesktopShell:
         deadline = time.monotonic() + 5.0
         while not self.bridge.is_running and not self.bridge.last_error and time.monotonic() < deadline:
             time.sleep(0.05)
+        if on_bridge_ready is not None:
+            on_bridge_ready()
 
         cfg = self.config_manager.config
         url = f"http://{cfg.bridge_host}:{cfg.bridge_port}/"
@@ -737,7 +744,7 @@ class MicaDesktopShell:
         self._start_tray()
         self._start_clipboard_watcher()
 
-        storage_dir = str(self.app_root / "data" / "webview2")
+        storage_dir = str(get_app_data_dir() / "webview2")
         Path(storage_dir).mkdir(parents=True, exist_ok=True)
         start_kwargs: dict[str, Any] = {
             "gui": "edgechromium" if sys.platform == "win32" else None,

@@ -14,7 +14,10 @@ from ipaddress import ip_address
 from pathlib import Path
 
 # Ensure package root is importable whether run directly or via PyInstaller
-APP_ROOT = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    APP_ROOT = Path(sys._MEIPASS)
+else:
+    APP_ROOT = Path(__file__).resolve().parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
@@ -72,7 +75,51 @@ def _release_existing_bridge(config) -> None:
                 time.sleep(0.1)
 
 
-def _run_legacy_qt(config_manager, engine, gpt_service) -> int:
+def _acquire_startup_lock(timeout_ms: int = 12000):
+    """Serialize concurrent launches on Windows so double-clicks never spawn two windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        kernel32.ReleaseMutex.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.CreateMutexW(None, False, "Local\\NovaIDM_Startup_Lock")
+        if not handle:
+            return None
+        wait_res = kernel32.WaitForSingleObject(handle, timeout_ms)
+        # WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership
+        if wait_res in (0, 0x80):
+            return handle
+        kernel32.CloseHandle(handle)
+        return None
+    except Exception:
+        return None
+
+
+def _release_startup_lock(handle) -> None:
+    if not handle or os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _run_legacy_qt(config_manager, engine, gpt_service, on_bridge_ready=None) -> int:
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 
     from PyQt5.QtCore import Qt
@@ -98,6 +145,11 @@ def _run_legacy_qt(config_manager, engine, gpt_service) -> int:
     bridge = LocalBridgeServer(config_manager, engine, gpt_service)
     window.attach_bridge(bridge)
     bridge.start()
+    deadline = time.monotonic() + 5.0
+    while not bridge.is_running and not bridge.last_error and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if on_bridge_ready is not None:
+        on_bridge_ready()
 
     window.show()
     exit_code = app.exec_()
@@ -106,13 +158,13 @@ def _run_legacy_qt(config_manager, engine, gpt_service) -> int:
     return exit_code
 
 
-def _run_mica_shell(config_manager, engine, gpt_service) -> int:
+def _run_mica_shell(config_manager, engine, gpt_service, on_bridge_ready=None) -> int:
     from desktop_shell import MicaDesktopShell
     from server.bridge import LocalBridgeServer
 
     bridge = LocalBridgeServer(config_manager, engine, gpt_service)
     shell = MicaDesktopShell(APP_ROOT, config_manager, engine, gpt_service, bridge)
-    return shell.run()
+    return shell.run(on_bridge_ready=on_bridge_ready)
 
 
 def main() -> int:
@@ -129,21 +181,33 @@ def main() -> int:
     from core.downloader import DownloadEngine
     from core.gpt_client import GPTService
 
-    config_manager = ConfigManager()
-    _release_existing_bridge(config_manager.config)
-    db = TaskDatabase()
-    engine = DownloadEngine(config_manager, db)
-    gpt_service = GPTService(config_manager, engine)
+    startup_lock = _acquire_startup_lock()
+    lock_released = False
 
-    if not legacy_qt:
-        try:
-            import webview  # noqa: F401
+    def release_lock() -> None:
+        nonlocal lock_released
+        if not lock_released:
+            lock_released = True
+            _release_startup_lock(startup_lock)
 
-            return _run_mica_shell(config_manager, engine, gpt_service)
-        except ImportError:
-            pass
+    try:
+        config_manager = ConfigManager()
+        _release_existing_bridge(config_manager.config)
+        db = TaskDatabase()
+        engine = DownloadEngine(config_manager, db)
+        gpt_service = GPTService(config_manager, engine)
 
-    return _run_legacy_qt(config_manager, engine, gpt_service)
+        if not legacy_qt:
+            try:
+                import webview  # noqa: F401
+
+                return _run_mica_shell(config_manager, engine, gpt_service, on_bridge_ready=release_lock)
+            except ImportError:
+                pass
+
+        return _run_legacy_qt(config_manager, engine, gpt_service, on_bridge_ready=release_lock)
+    finally:
+        release_lock()
 
 
 if __name__ == "__main__":

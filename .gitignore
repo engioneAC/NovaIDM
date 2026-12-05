@@ -13,11 +13,16 @@ env/
 
 # Local runtime data, SQLite DB, user config & API keys
 data/
+.env
+.env.*
+*.log
 
 # PyInstaller / build artifacts
 build/
 dist/
+web/dist/
 *.spec
+*.zip
 
 # IDE / OS metadata
 .vscode/

@@ -1,21 +1,37 @@
 # NovaIDM
 
-NovaIDM 是面向 Windows 的本地下载管理器。默认桌面界面使用 pywebview 承载 Edge WebView2，在 Windows 11 上启用原生 Mica 背景和圆角，并通过 pystray 提供系统托盘。界面由 React、TypeScript、Tailwind CSS 和 shadcn/ui 构建。FastAPI 在本机向桌面界面和浏览器扩展提供 HTTP API 和 WebSocket 事件。可通过 `--legacy-qt` 启动 PyQt5 界面。
+NovaIDM 是面向 Windows 的本地多线程下载管理器。默认桌面端使用 `pywebview` 承载 Edge WebView2，在 Windows 11 上启用原生 Mica 半透明云母与圆角效果，并通过 `pystray` 提供系统托盘；前端采用 React、TypeScript、Tailwind CSS 与 shadcn/ui 构建，后端由 FastAPI 提供本地 HTTP API 与 WebSocket 实时事件。源码运行模式下亦可通过 `--legacy-qt` 启动 PyQt5 备用界面。
 
-## 功能
+## 核心功能
 
-- **多线程与断点续传**：HTTP/HTTPS 下载支持 1–32 个线程。服务器支持 Range 请求时，下载器保存各分片的进度，暂停后可从断点恢复。空闲线程通过工作窃取接手尚未完成的区间。
-- **流媒体**：支持 HLS（M3U8）和 DASH。FFmpeg 可处理 HLS，并将 DASH 的独立视频与音频轨道封装成一个文件。配置 FFmpeg 路径或将其加入 `PATH`。
-- **任务组织**：支持通配符批量导入、从文本提取链接、按后缀抓取网页资源、下载队列、计划任务、全局与单任务限速，以及按分类选择保存目录。任务详情可查看分片和实时速度，并为已完成的文件计算 MD5 和 SHA256。
-- **批量选择和删除**：在任务列表中拖拽框选，按住 Ctrl 或 Cmd 可追加选择。也可勾选单行，或用表头复选框、Ctrl+A（Cmd+A）选中当前列表中可见的任务。批量工具栏可继续、暂停或删除任务。删除前需要确认，可选择同时删除本地文件。
-- **浏览器下载确认**：扩展接管下载后，可打开独立、可拖动的确认窗口。确认启动后，窗口可缩为可拖动的进度卡片，也可按保存的偏好直接转入后台。卡片支持最小化、暂停、继续和打开已完成的文件。
-- **浏览器扩展**：Chrome 和 Edge 的 Manifest V3 扩展支持下载接管、媒体嗅探、批量发送和站点链接抓取。网页视频浮条可自由拖动，并按站点记忆位置。
+- **多线程与断点续传**：HTTP/HTTPS 下载支持 1–32 并发线程。服务器支持 Range 请求时自动分片并发下载并记录断点，暂停后可续传，空闲线程通过工作窃取接管未完成区间。
+- **流媒体下载与合并**：支持 HLS（M3U8）与 DASH 音视频分离流。配合 FFmpeg（可在设置中指定路径或加入系统 `PATH`）自动完成 HLS 封装与 DASH 无损合并。
+- **任务管理与队列**：支持通配符批量导入、文本链接提取、网页资源按后缀抓取、下载队列、定时计划任务、全局/单任务限速、自定义文件分类目录，以及完成后的 MD5 / SHA256 校验。
+- **批量选择与删除确认**：任务列表支持拖拽框选（按住 `Ctrl` 追加选择）、行复选框、`Ctrl+A` 全选当前可见任务以及批量继续/暂停/删除；删除前弹出确认框，可按需开启「同时删除本地磁盘上的文件」。
+- **独立下载确认窗与简略进度卡**：浏览器扩展接管下载后，弹出可自由拖动的独立下载确认窗（不打断主窗口状态）；点击「立即下载」后默认收缩为实时简略进度浮窗，支持暂停/继续、后台运行、打开主界面及完成后直达文件/目录。
+- **浏览器扩展（Manifest V3）**：支持 Chrome 与 Edge 下载接管、音视频嗅探、批量发送与网页抓取；网页视频悬浮条可自由拖动并按站点记忆位置。
 
-## 安装与运行
+## 直接运行 Windows 可执行程序（推荐）
 
-需要 Python 3.10 或更新版本、支持项目 Vite 版本的 Node.js 和 npm，以及 Edge WebView2 Runtime。前端编译结果位于 `web/dist`。
+已打包的独立桌面程序位于 `dist\NovaIDM\` 目录，开箱即用，无需安装 Python 或 Node.js（仅需系统自带的 Edge WebView2 Runtime，Windows 11 默认内置）：
 
-在项目根目录运行以下 PowerShell 命令。
+1. 双击运行 `dist\NovaIDM\NovaIDM.exe`。
+2. 首次启动会自动在同级 `dist\NovaIDM\data\` 目录生成配置（`config.json`）、任务数据库（`novaidm.db`）与 WebView2 缓存，整目录可便携拷贝。
+3. 配套浏览器扩展已随包复制在 `dist\NovaIDM\extension\` 目录，可直接加载到 Chrome / Edge。
+4. 启动后也可在浏览器中访问本地 Web 控制台，默认地址为 `http://127.0.0.1:17890/`。
+
+> **说明**：程序内置单实例启动保护与托盘常驻，重复启动不会弹出多个窗口；在系统托盘右键菜单可随时显示主界面、新建下载、全部暂停或退出程序。
+
+## 安装 Chrome / Edge 扩展
+
+1. 在浏览器打开 `chrome://extensions` 或 `edge://extensions`，开启右上角「开发者模式」。
+2. 点击「加载已解压的扩展程序」，选择 `dist\NovaIDM\extension`（便携版）或项目根目录下的 `extension`（源码版）。
+3. 在 NovaIDM 桌面端「设置 → 浏览器扩展」中查看桥接端口与认证令牌（或直接点击「打开扩展目录」），填入扩展设置页并点击测试连接。
+4. 按需在扩展中启用下载接管或网页视频浮条，在桌面端「设置 → 文件类型拦截」调整接管后缀与确认弹窗行为。
+
+## 从源码安装与运行
+
+需要 Python 3.10+、Node.js（含 npm）以及 Edge WebView2 Runtime。在项目根目录运行：
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -25,38 +41,33 @@ npm run build
 Pop-Location
 ```
 
-双击 `启动NovaIDM.bat`，或运行下列命令启动桌面版。
+启动桌面端（双击 `启动NovaIDM.bat` 或执行命令）：
 
 ```powershell
 .\启动NovaIDM.bat
 python run.py
 ```
 
-启动 PyQt5 备用界面。
+如需启动 PyQt5 备用界面（仅源码运行模式，需已安装 `PyQt5`）：
 
 ```powershell
 python run.py --legacy-qt
 ```
 
-应用启动后，可用浏览器访问本地 Web 控制台，默认地址为 `http://127.0.0.1:17890/`。
+## 重新打包 EXE 与运行测试
 
-## 安装 Chrome / Edge 扩展
-
-1. 打开 `chrome://extensions` 或 `edge://extensions`，开启开发者模式。
-2. 选择「加载已解压的扩展程序」，打开项目中的 `extension` 目录。
-3. 在桌面端的「设置 → 浏览器扩展」查看桥接端口和令牌。在扩展的「设置」页填入并测试连接。
-4. 在扩展设置中启用下载接管或视频浮条。桌面端可在「设置 → 文件类型拦截」调整接管规则和是否显示下载确认窗口。
-
-## 打包与测试
-
-构建前端后，从项目根目录运行 Windows 打包脚本。
+修改前端后请先在 `web` 目录执行 `npm run build`，再于项目根目录运行打包脚本：
 
 ```powershell
 python -m pip install pyinstaller
 .\build_exe.bat
 ```
 
-在项目根目录运行下载引擎、桥接、桌面弹窗和扩展测试。
+打包完成后会输出：
+- 主程序：`dist\NovaIDM\NovaIDM.exe`
+- 配套扩展：`dist\NovaIDM\extension\`
+
+运行自动化测试（下载引擎、本地桥接、独立弹窗与扩展嗅探/拖拽）：
 
 ```powershell
 python -u tests/test_core.py

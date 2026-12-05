@@ -141,6 +141,14 @@ def _web_dist_dir() -> Path:
     return _app_base_dir() / "web" / "dist"
 
 
+def _extension_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        portable = Path(sys.executable).resolve().parent / "extension"
+        if portable.is_dir():
+            return portable
+    return _app_base_dir() / "extension"
+
+
 def _open_local_path(path: Path) -> None:
     if not path.exists():
         raise HTTPException(404, f"路径不存在：{path}")
@@ -706,7 +714,7 @@ class LocalBridgeServer:
             cfg = self.config_manager.config
             data = asdict(cfg)
             data["ffmpeg_detected"] = find_ffmpeg(cfg.ffmpeg_path) or ""
-            data["extension_dir"] = str(_app_base_dir() / "extension")
+            data["extension_dir"] = str(_extension_dir())
             data["gpt_configured"] = self.gpt_service.is_configured()
             data["default_intercept_extensions"] = _DEFAULT_INTERCEPT_EXTENSIONS.split()
             return data
