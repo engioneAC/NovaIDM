@@ -12,7 +12,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from core.categories import EXT_TO_CATEGORY
 
@@ -323,6 +323,49 @@ class DesktopApi:
         }
 
 
+class PopupApi(DesktopApi):
+    """Scope native window operations to a single browser capture."""
+
+    def __init__(self, shell: "MicaDesktopShell") -> None:
+        super().__init__(shell)
+        self._window = None
+
+    def minimize(self) -> None:
+        if self._window is not None:
+            self._window.minimize()
+
+    def close(self) -> None:
+        if self._window is not None:
+            self._window.destroy()
+
+    def resize_popup(self, width: int, height: int) -> None:
+        window = self._window
+        if window is not None:
+            width = max(420, min(1200, int(width)))
+            height = max(190, min(1000, int(height)))
+            self._shell._invoke_ui(lambda: window.resize(width, height), window)
+
+    def show_main_window(self) -> None:
+        self._shell.show_window()
+
+    def toggle_maximize(self) -> bool:
+        return False
+
+    def is_maximized(self) -> bool:
+        return False
+
+    def select_directory(self, initial_dir: str = "") -> str:
+        return self._shell.select_directory(initial_dir, window=self._window) if self._window else ""
+
+    def select_file(
+        self, title: str = "选择文件", initial_path: str = "", file_types: Optional[list[str]] = None
+    ) -> str:
+        return self._shell.select_file(initial_path, file_types, window=self._window) if self._window else ""
+
+    def set_theme(self, mode: str) -> bool:
+        return self._shell.apply_theme(mode == "dark", self._window) if self._window else False
+
+
 class MicaDesktopShell:
     """Manages the frameless pywebview Edge WebView2 window, Win11 Mica DWM, tray, and clipboard."""
 
@@ -344,11 +387,15 @@ class MicaDesktopShell:
         self._stop_event = threading.Event()
         self._clipboard_seen: set[str] = set()
         self._api = DesktopApi(self)
+        self._popup_ready = threading.Event()
+        self._popup_lock = threading.Lock()
+        self._popups: dict[str, Any] = {}
 
-    def _get_hwnd(self) -> int:
-        if self.window is None:
+    def _get_hwnd(self, window: Any = None) -> int:
+        window = self.window if window is None else window
+        if window is None:
             return 0
-        native = getattr(self.window, "native", None)
+        native = getattr(window, "native", None)
         if native is not None:
             try:
                 return int(native.Handle.ToInt64())
@@ -357,28 +404,27 @@ class MicaDesktopShell:
                     return int(native.Handle.ToInt32())
                 except Exception:
                     pass
-        if sys.platform == "win32":
+        if sys.platform == "win32" and window is self.window:
             try:
-                return int(ctypes.windll.user32.FindWindowW(None, self.window.title))
+                return int(ctypes.windll.user32.FindWindowW(None, window.title))
             except Exception:
                 pass
         return 0
 
-    def _invoke_ui(self, fn: Callable[[], None]) -> None:
-        native = getattr(self.window, "native", None)
-        if native is not None and hasattr(native, "Invoke"):
-            try:
-                from System import Action
+    def _invoke_ui(self, fn: Callable[[], None], window: Any = None) -> None:
+        window = self.window if window is None else window
+        native = getattr(window, "native", None)
+        if native is not None and getattr(native, "InvokeRequired", False):
+            from System import Action
 
-                native.Invoke(Action(fn))
-                return
-            except Exception:
-                pass
-        fn()
+            native.Invoke(Action(fn))
+        else:
+            fn()
 
-    def apply_theme(self, dark: bool) -> bool:
-        hwnd = self._get_hwnd()
-        native = getattr(self.window, "native", None)
+    def apply_theme(self, dark: bool, window: Any = None) -> bool:
+        window = self.window if window is None else window
+        hwnd = self._get_hwnd(window)
+        native = getattr(window, "native", None)
         if not hwnd:
             return False
 
@@ -386,9 +432,10 @@ class MicaDesktopShell:
 
         def _do():
             result[0] = apply_windows_mica(hwnd, dark=dark, form=native)
-            self.mica_enabled = result[0]
+            if window is self.window:
+                self.mica_enabled = result[0]
 
-        self._invoke_ui(_do)
+        self._invoke_ui(_do, window)
         return result[0]
 
     def minimize_window(self) -> None:
@@ -457,6 +504,7 @@ class MicaDesktopShell:
     def quit(self) -> None:
         self._quitting = True
         self._stop_event.set()
+        self._close_popups()
         if self.window is not None:
             try:
                 self.window.destroy()
@@ -464,22 +512,24 @@ class MicaDesktopShell:
                 pass
         self.shutdown()
 
-    def select_directory(self, initial_dir: str = "") -> str:
-        if self.window is None:
+    def select_directory(self, initial_dir: str = "", *, window: Any = None) -> str:
+        window = self.window if window is None else window
+        if window is None:
             return ""
         import webview
 
         directory = initial_dir if initial_dir and Path(initial_dir).exists() else ""
         try:
-            res = self.window.create_file_dialog(webview.FOLDER_DIALOG, directory=directory)
+            res = window.create_file_dialog(webview.FileDialog.FOLDER, directory=directory)
             if res and len(res) > 0:
                 return str(res[0])
         except Exception:
             pass
         return ""
 
-    def select_file(self, initial_path: str = "", file_types: Optional[list[str]] = None) -> str:
-        if self.window is None:
+    def select_file(self, initial_path: str = "", file_types: Optional[list[str]] = None, *, window: Any = None) -> str:
+        window = self.window if window is None else window
+        if window is None:
             return ""
         import webview
 
@@ -488,16 +538,80 @@ class MicaDesktopShell:
             kwargs: dict[str, Any] = {"directory": directory}
             if file_types:
                 kwargs["file_types"] = tuple(file_types)
-            res = self.window.create_file_dialog(webview.OPEN_DIALOG, **kwargs)
+            res = window.create_file_dialog(webview.FileDialog.OPEN, **kwargs)
             if res and len(res) > 0:
                 return str(res[0])
         except Exception:
             pass
         return ""
 
-    def _on_browser_download_request(self, _payload: dict[str, Any]) -> None:
-        # Wake the Mica window; FastAPI bridge broadcasts `browser_download_requested` over WS
-        threading.Thread(target=self.show_window, daemon=True).start()
+    def _on_browser_download_request(self, payload: dict[str, Any]) -> None:
+        threading.Thread(
+            target=self._open_download_popup, args=(payload["popup_id"],),
+            name="NovaIDM-DownloadPopup", daemon=True,
+        ).start()
+
+    def _open_download_popup(self, popup_id: str) -> None:
+        import webview
+
+        if not self._popup_ready.wait(timeout=8) or self._quitting:
+            self.bridge.discard_popup(popup_id)
+            return
+
+        cfg = self.config_manager.config
+        query = urlencode({"mode": "popup", "popupId": popup_id})
+        dark = cfg.theme == "dark"
+        api = PopupApi(self)
+        try:
+            # pywebview 6.2.1 dispatches secondary windows through WinForms Invoke
+            # when create_window is called from a worker after webview.start().
+            window = webview.create_window(
+                title="新建下载 · NovaIDM",
+                url=f"http://{cfg.bridge_host}:{cfg.bridge_port}/?{query}",
+                js_api=api,
+                width=540,
+                height=540,
+                min_size=(420, 190),
+                frameless=True,
+                easy_drag=False,
+                transparent=_windows_build_number() >= 22000,
+                background_color="#16161a" if dark else "#f4f4f6",
+            )
+            api._window = window
+
+            def forget() -> None:
+                with self._popup_lock:
+                    self._popups.pop(popup_id, None)
+                self.bridge.discard_popup(popup_id)
+
+            with self._popup_lock:
+                self._popups[popup_id] = window
+                window.events.closed += forget
+            if window.events.closed.is_set():
+                forget()
+                return
+            if self._quitting:
+                window.destroy()
+                return
+            self.apply_theme(dark, window)
+            if window.events.shown.wait(timeout=5) and not window.events.closed.is_set():
+                _bring_hwnd_to_front(self._get_hwnd(window))
+        except Exception:
+            self.bridge.discard_popup(popup_id)
+            logger.exception("Could not open the browser download window")
+
+    def _close_popups(self) -> None:
+        with self._popup_lock:
+            windows = tuple(self._popups.values())
+        for window in windows:
+            try:
+                window.destroy()
+            except Exception:
+                logger.debug("Could not close download window", exc_info=True)
+
+    def _on_window_closed(self) -> None:
+        self._quitting = True
+        self._close_popups()
 
     def _on_window_closing(self) -> bool:
         if (
@@ -510,6 +624,7 @@ class MicaDesktopShell:
         return True
 
     def _on_window_shown(self) -> None:
+        self._popup_ready.set()
         theme = str(self.config_manager.config.theme or "light").lower()
         dark = theme == "dark"
         self.apply_theme(dark)
@@ -615,6 +730,7 @@ class MicaDesktopShell:
             background_color="#16161a" if cfg.theme == "dark" else "#f4f4f6",
         )
         self.window.events.closing += self._on_window_closing
+        self.window.events.closed += self._on_window_closed
         self.window.events.shown += self._on_window_shown
         self.window.events.loaded += self._on_window_shown
 

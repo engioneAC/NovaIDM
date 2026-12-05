@@ -1,20 +1,19 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { TooltipProvider } from "@/components/ui/primitives";
 import { TitleBar } from "@/components/TitleBar";
 import { Sidebar } from "@/components/Sidebar";
 import { TaskList } from "@/components/TaskList";
+import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { RightDrawer } from "@/components/RightDrawer";
 import { AddDownloadModal } from "@/components/AddDownloadModal";
 import { BatchModal } from "@/components/BatchModal";
-import { SettingsModal } from "@/components/SettingsModal";
 import { ExtensionModal } from "@/components/ExtensionModal";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ClipboardToast } from "@/components/ClipboardToast";
-import { api, parseStoredAiMessages } from "@/lib/api";
+import { api } from "@/lib/api";
 import { copyToClipboard, getNativeApi, isDesktopShell, syncNativeTheme } from "@/lib/native";
 import type {
-  AIMessage,
   AppConfig,
   BrowserDownloadPrefill,
   DownloadTask,
@@ -22,6 +21,11 @@ import type {
   StatusFilter,
 } from "@/types";
 import { ACTIVE_STATUSES, CATEGORY_FALLBACK_LABELS } from "@/lib/utils";
+
+const SettingsModal = lazy(() => import("@/components/SettingsModal").then((module) => ({ default: module.SettingsModal })));
+const StandaloneDownloadPopup = lazy(() =>
+  import("@/components/StandaloneDownloadPopup").then((module) => ({ default: module.StandaloneDownloadPopup }))
+);
 
 const STATUS_TITLES: Record<StatusFilter, string> = {
   all: "全部任务",
@@ -50,6 +54,14 @@ function matchesStatus(task: DownloadTask, filter: StatusFilter): boolean {
 }
 
 export default function App() {
+  const params = new URLSearchParams(window.location.search);
+  const popupId = params.get("popupId");
+  return params.get("mode") === "popup" && popupId
+    ? <Suspense fallback={null}><StandaloneDownloadPopup popupId={popupId} /></Suspense>
+    : <MainApp />;
+}
+
+function MainApp() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [totalSpeed, setTotalSpeed] = useState(0);
@@ -62,16 +74,11 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("newest");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [deleteRequest, setDeleteRequest] = useState<{ ids: string[]; deleteFile: boolean } | null>(null);
 
-  // Right drawer (Inspector / AI)
+  // Right drawer (Inspector)
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<"inspector" | "ai">("inspector");
   const [inspectedId, setInspectedId] = useState<string | null>(null);
-
-  // AI chat state
-  const [aiMessages, setAiMessages] = useState<AIMessage[]>([]);
-  const [aiStreaming, setAiStreaming] = useState(false);
-  const [aiStreamText, setAiStreamText] = useState("");
 
   // Modals & Toasts
   const [addOpen, setAddOpen] = useState(false);
@@ -153,21 +160,11 @@ export default function App() {
     }
   }, []);
 
-  const refreshAiHistory = useCallback(async () => {
-    try {
-      const res = await api.aiHistory();
-      setAiMessages(parseStoredAiMessages(res.messages || []));
-    } catch {
-      // ignore
-    }
-  }, []);
-
   // Initial load
   useEffect(() => {
     void refreshConfig();
     void refreshTasks();
-    void refreshAiHistory();
-  }, [refreshConfig, refreshTasks, refreshAiHistory]);
+  }, [refreshConfig, refreshTasks]);
 
   // WebSocket live event connection + gentle fallback polling
   useEffect(() => {
@@ -235,40 +232,6 @@ export default function App() {
     };
   }, [refreshTasks, refreshConfig]);
 
-  // Global keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const typing =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCommandOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
-        e.preventDefault();
-        setAddPrefill(null);
-        setAddOpen(true);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") {
-        e.preventDefault();
-        setDrawerOpen((open) => {
-          if (open && drawerTab === "ai") return false;
-          setDrawerTab("ai");
-          return true;
-        });
-      } else if (e.key === "Delete" && !typing && selectedIds.size > 0) {
-        e.preventDefault();
-        void handleDelete(Array.from(selectedIds), false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerTab, selectedIds]);
-
   // Derived counts & filtered list
   const statusCounts = useMemo<Record<StatusFilter, number>>(
     () => ({
@@ -309,6 +272,54 @@ export default function App() {
     return sorted;
   }, [tasks, activeStatus, activeCategory, searchQuery, sortKey]);
 
+  const visibleIds = useMemo(() => visibleTasks.map((task) => task.id), [visibleTasks]);
+  const selectAllVisible = useCallback((checked: boolean) => {
+    if (checked) {
+      setSelectedIds(new Set(visibleIds));
+      return;
+    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visibleIds) next.delete(id);
+      return next;
+    });
+  }, [visibleIds]);
+
+  useEffect(() => setSelectedIds(new Set()), [activeStatus, activeCategory, searchQuery]);
+
+  const requestDelete = useCallback((ids: string[], deleteFile = false) => {
+    if (ids.length) setDeleteRequest({ ids, deleteFile });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const typing = target?.isContentEditable || target?.closest(
+        "textarea, select, input:not([type=checkbox]), [role=textbox]"
+      );
+      const modalOpen = addOpen || batchOpen || settingsOpen || extensionOpen || commandOpen || deleteRequest;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === "k" && (!modalOpen || commandOpen)) {
+        e.preventDefault();
+        setCommandOpen((value) => !value);
+      } else if (!modalOpen && (e.ctrlKey || e.metaKey) && key === "n") {
+        e.preventDefault();
+        setAddPrefill(null);
+        setAddOpen(true);
+      } else if (!modalOpen && !typing && !target?.closest("input") && (e.ctrlKey || e.metaKey) && key === "a") {
+        e.preventDefault();
+        selectAllVisible(true);
+      } else if (!modalOpen && !typing && key === "delete" && selectedIds.size) {
+        e.preventDefault();
+        requestDelete(Array.from(selectedIds));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [addOpen, batchOpen, settingsOpen, extensionOpen, commandOpen, deleteRequest,
+      requestDelete, selectedIds, selectAllVisible]);
+
   const viewTitle = useMemo(() => {
     if (activeCategory) {
       const rule = config?.categories?.find((c) => c.key === activeCategory);
@@ -345,17 +356,18 @@ export default function App() {
 
   const handleDelete = async (ids: string[], deleteFile: boolean) => {
     if (!ids.length) return;
-    if (deleteFile && !window.confirm(`确定删除选中的 ${ids.length} 个任务及其本地文件？此操作不可撤销。`)) {
-      return;
-    }
-    await Promise.allSettled(ids.map((id) => api.deleteTask(id, deleteFile)));
+    const results = await Promise.allSettled(ids.map((id) => api.deleteTask(id, deleteFile)));
+    const removed = ids.filter((_, index) => results[index].status === "fulfilled");
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      ids.forEach((id) => next.delete(id));
+      removed.forEach((id) => next.delete(id));
       return next;
     });
-    if (inspectedId && ids.includes(inspectedId)) setInspectedId(null);
-    notify(deleteFile ? `已删除 ${ids.length} 个任务及本地文件` : `已移除 ${ids.length} 个任务`);
+    setInspectedId((id) => id && removed.includes(id) ? null : id);
+    const failure = results.find((result) => result.status === "rejected");
+    notify(failure
+      ? `已删除 ${removed.length} 项，${ids.length - removed.length} 项失败：${failure.reason instanceof Error ? failure.reason.message : "操作失败"}`
+      : `已删除 ${removed.length} 个任务`);
     void refreshTasks();
   };
 
@@ -391,116 +403,11 @@ export default function App() {
 
   const handleComputeHash = async (id: string) => {
     setInspectedId(id);
-    setDrawerTab("inspector");
     setDrawerOpen(true);
     try {
       await api.computeHashes(id);
       notify("MD5 / SHA256 计算完成");
       void refreshTasks();
-    } catch (err) {
-      notify((err as Error).message);
-    }
-  };
-
-  const handleAiRename = async (id: string) => {
-    const task = tasks.find((t) => t.id === id);
-    if (!task) return;
-    notify("GPT 正在生成规范文件名…");
-    try {
-      const res = await api.aiRename({
-        url: task.url,
-        page_title: task.page_title,
-        current_filename: task.filename,
-        mime_type: task.mime_type,
-        total_size: task.total_size,
-      });
-      const suggested = res.filename || task.filename;
-      const confirmed = window.prompt("确认 AI 建议的文件名：", suggested);
-      if (!confirmed || !confirmed.trim()) return;
-      await api.renameTask(id, confirmed.trim(), res.category || "");
-      notify(`已重命名为 ${confirmed.trim()}`);
-      void refreshTasks();
-    } catch (err) {
-      notify((err as Error).message);
-    }
-  };
-
-  const handleAiSummarize = async (id: string) => {
-    const task = tasks.find((t) => t.id === id);
-    if (!task) return;
-    setDrawerTab("ai");
-    setDrawerOpen(true);
-    setAiStreaming(true);
-    setAiStreamText("");
-    setAiMessages((prev) => [
-      ...prev,
-      { id: `u-${Date.now()}`, role: "user", content: `总结已下载文件：${task.filename}` },
-    ]);
-    try {
-      const res = await api.aiSummarize(id);
-      const reply = res.ok ? res.summary || "未返回摘要" : `总结失败：${res.error || "未知错误"}`;
-      setAiMessages((prev) => [
-        ...prev,
-        { id: `a-${Date.now()}`, role: "assistant", content: reply },
-      ]);
-    } catch (err) {
-      setAiMessages((prev) => [
-        ...prev,
-        { id: `a-${Date.now()}`, role: "assistant", content: `总结失败：${(err as Error).message}` },
-      ]);
-    } finally {
-      setAiStreaming(false);
-    }
-  };
-
-  const handleSendAi = async (text: string) => {
-    const history = aiMessages
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .slice(-24)
-      .map((m) => ({ role: m.role, content: m.content }));
-
-    setAiMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: "user", content: text }]);
-    setAiStreaming(true);
-    setAiStreamText("");
-
-    let acc = "";
-    await api.streamAiChat(
-      { user_text: text, history, selected_task_id: inspectedId || undefined },
-      {
-        onDelta: (chunk) => {
-          acc += chunk;
-          setAiStreamText(acc);
-        },
-        onDone: (reply, actions) => {
-          setAiStreaming(false);
-          setAiStreamText("");
-          setAiMessages((prev) => [
-            ...prev,
-            {
-              id: `a-${Date.now()}`,
-              role: "assistant",
-              content: reply || acc,
-              actions,
-            },
-          ]);
-          void refreshTasks();
-        },
-        onError: (errMsg) => {
-          setAiStreaming(false);
-          setAiStreamText("");
-          setAiMessages((prev) => [
-            ...prev,
-            { id: `e-${Date.now()}`, role: "assistant", content: `操作失败：${errMsg}` },
-          ]);
-        },
-      }
-    );
-  };
-
-  const handleClearAi = async () => {
-    try {
-      await api.aiClearHistory();
-      setAiMessages([]);
     } catch (err) {
       notify((err as Error).message);
     }
@@ -538,15 +445,6 @@ export default function App() {
             setAddPrefill(null);
             setAddOpen(true);
           }}
-          aiOpen={drawerOpen && drawerTab === "ai"}
-          onToggleAi={() => {
-            if (drawerOpen && drawerTab === "ai") {
-              setDrawerOpen(false);
-            } else {
-              setDrawerTab("ai");
-              setDrawerOpen(true);
-            }
-          }}
           themePref={themePref}
           onCycleTheme={() => void handleCycleTheme()}
         />
@@ -572,8 +470,6 @@ export default function App() {
             onChangeSpeedLimit={(kbps) => void handleChangeSpeedLimit(kbps)}
             bridgeOnline={bridgeOnline}
             bridgePort={config?.bridge_port || 17890}
-            gptConfigured={Boolean(config?.gpt_configured)}
-            gptModel={config?.gpt?.model || ""}
             onOpenBatch={() => setBatchOpen(true)}
             onOpenExtension={() => setExtensionOpen(true)}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -584,15 +480,15 @@ export default function App() {
             <TaskList
               title={viewTitle}
               tasks={visibleTasks}
+              selectedTasks={tasks.filter((task) => selectedIds.has(task.id))}
               categories={config?.categories || []}
               selectedIds={selectedIds}
-              inspectedId={drawerOpen && drawerTab === "inspector" ? inspectedId : null}
+              inspectedId={drawerOpen ? inspectedId : null}
               searchQuery={searchQuery}
               onClearSearch={() => setSearchQuery("")}
               sortKey={sortKey}
               onChangeSort={setSortKey}
               isQueueView={activeStatus === "queue" && !activeCategory}
-              gptConfigured={Boolean(config?.gpt_configured)}
               onSelectRow={(id, multi) => {
                 setSelectedIds((prev) => {
                   const next = multi ? new Set(prev) : new Set<string>();
@@ -601,16 +497,17 @@ export default function App() {
                   return next;
                 });
               }}
+              onSelectAll={selectAllVisible}
+              onReplaceSelection={setSelectedIds}
               onClearSelection={() => setSelectedIds(new Set())}
               onOpenInspector={(id) => {
                 setInspectedId(id);
-                setDrawerTab("inspector");
                 setDrawerOpen(true);
               }}
               onPause={(ids) => void handlePause(ids)}
               onResume={(ids) => void handleResume(ids)}
               onRestart={(id) => void handleRestart(id)}
-              onDelete={(ids, delFile) => void handleDelete(ids, delFile)}
+              onDelete={requestDelete}
               onOpenFile={(id) => void handleOpenFile(id)}
               onRevealFile={(id) => void handleRevealFile(id)}
               onCopyUrl={async (url) => {
@@ -618,8 +515,6 @@ export default function App() {
                 notify("已复制下载链接");
               }}
               onComputeHash={(id) => void handleComputeHash(id)}
-              onAiRename={(id) => void handleAiRename(id)}
-              onAiSummarize={(id) => void handleAiSummarize(id)}
               onStartQueue={async () => {
                 const res = await api.startQueue();
                 notify(`已启动队列，恢复 ${res.count} 个任务`);
@@ -640,22 +535,12 @@ export default function App() {
               {drawerOpen && (
                 <RightDrawer
                   open={drawerOpen}
-                  tab={drawerTab}
-                  onChangeTab={setDrawerTab}
                   onClose={() => setDrawerOpen(false)}
                   task={inspectedTask}
                   speedHistory={inspectedId ? speedHistories[inspectedId] || [] : []}
-                  gptConfigured={Boolean(config?.gpt_configured)}
-                  aiMessages={aiMessages}
-                  aiStreaming={aiStreaming}
-                  aiStreamText={aiStreamText}
-                  onSendAi={(t) => void handleSendAi(t)}
-                  onClearAi={() => void handleClearAi()}
-                  onSummarizeTask={(id) => void handleAiSummarize(id)}
-                  onAiRenameTask={(id) => void handleAiRename(id)}
                   onPause={(id) => void handlePause([id])}
                   onResume={(id) => void handleResume([id])}
-                  onDelete={(id, delFile) => void handleDelete([id], delFile)}
+                  onDelete={(id) => requestDelete([id])}
                   onOpenFile={(id) => void handleOpenFile(id)}
                   onRevealFile={(id) => void handleRevealFile(id)}
                   onTaskUpdated={() => void refreshTasks()}
@@ -667,6 +552,16 @@ export default function App() {
         </div>
 
         {/* Modals */}
+        {deleteRequest && (
+          <DeleteConfirmDialog
+            name={deleteRequest.ids.length === 1
+              ? tasks.find((task) => task.id === deleteRequest.ids[0])?.filename || "选中的任务"
+              : `选中的 ${deleteRequest.ids.length} 个任务`}
+            initialDeleteFile={deleteRequest.deleteFile}
+            onClose={() => setDeleteRequest(null)}
+            onConfirm={(deleteFile) => handleDelete(deleteRequest.ids, deleteFile)}
+          />
+        )}
         <AddDownloadModal
           open={addOpen}
           onOpenChange={setAddOpen}
@@ -678,20 +573,23 @@ export default function App() {
         <BatchModal
           open={batchOpen}
           onOpenChange={setBatchOpen}
-          gptConfigured={Boolean(config?.gpt_configured)}
           onAdded={() => void refreshTasks()}
           onNotify={notify}
         />
-        <SettingsModal
-          open={settingsOpen}
-          onOpenChange={setSettingsOpen}
-          config={config}
-          onSaved={(cfg) => {
-            setConfig(cfg);
-            void refreshTasks();
-          }}
-          onNotify={notify}
-        />
+        {settingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsModal
+              open={settingsOpen}
+              onOpenChange={setSettingsOpen}
+              config={config}
+              onSaved={(cfg) => {
+                setConfig(cfg);
+                void refreshTasks();
+              }}
+              onNotify={notify}
+            />
+          </Suspense>
+        )}
         <ExtensionModal
           open={extensionOpen}
           onOpenChange={setExtensionOpen}
@@ -707,7 +605,6 @@ export default function App() {
           onChangeSearch={setSearchQuery}
           onSelectTask={(id) => {
             setInspectedId(id);
-            setDrawerTab("inspector");
             setDrawerOpen(true);
           }}
           onOpenAddWithUrl={(url) => {
@@ -717,10 +614,6 @@ export default function App() {
           onOpenBatch={() => setBatchOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenExtension={() => setExtensionOpen(true)}
-          onToggleAi={() => {
-            setDrawerTab("ai");
-            setDrawerOpen(true);
-          }}
           onPauseAll={async () => {
             const res = await api.pauseAll();
             notify(`已暂停 ${res.count} 个任务`);

@@ -1,4 +1,3 @@
-import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowDownToLine, Link2, X } from "lucide-react";
 import { Button } from "@/components/ui/primitives";

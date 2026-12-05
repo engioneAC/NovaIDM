@@ -1,58 +1,65 @@
-# NovaIDM — 本地化 IDM 复刻版（含浏览器扩展 + GPT 智能模型）
+# NovaIDM
 
-**NovaIDM** 是一款面向 Windows 的本地桌面多线程高速下载管理器，完整复刻 Internet Download Manager (IDM) 的核心体验，配备 Chrome / Edge Manifest V3 浏览器扩展程序，并深度集成可自定义配置的 **GPT 大模型**（支持 OpenAI GPT 系列、DeepSeek、Ollama 本地模型及任意 OpenAI 兼容接口）。
+NovaIDM 是面向 Windows 的本地下载管理器。默认桌面界面使用 pywebview 承载 Edge WebView2，在 Windows 11 上启用原生 Mica 背景和圆角，并通过 pystray 提供系统托盘。界面由 React、TypeScript、Tailwind CSS 和 shadcn/ui 构建。FastAPI 在本机向桌面界面和浏览器扩展提供 HTTP API 和 WebSocket 事件。可通过 `--legacy-qt` 启动 PyQt5 界面。
 
----
+## 功能
 
-## 核心功能一览
+- **多线程与断点续传**：HTTP/HTTPS 下载支持 1–32 个线程。服务器支持 Range 请求时，下载器保存各分片的进度，暂停后可从断点恢复。空闲线程通过工作窃取接手尚未完成的区间。
+- **流媒体**：支持 HLS（M3U8）和 DASH。FFmpeg 可处理 HLS，并将 DASH 的独立视频与音频轨道封装成一个文件。配置 FFmpeg 路径或将其加入 `PATH`。
+- **任务组织**：支持通配符批量导入、从文本提取链接、按后缀抓取网页资源、下载队列、计划任务、全局与单任务限速，以及按分类选择保存目录。任务详情可查看分片和实时速度，并为已完成的文件计算 MD5 和 SHA256。
+- **批量选择和删除**：在任务列表中拖拽框选，按住 Ctrl 或 Cmd 可追加选择。也可勾选单行，或用表头复选框、Ctrl+A（Cmd+A）选中当前列表中可见的任务。批量工具栏可继续、暂停或删除任务。删除前需要确认，可选择同时删除本地文件。
+- **浏览器下载确认**：扩展接管下载后，可打开独立、可拖动的确认窗口。确认启动后，窗口可缩为可拖动的进度卡片，也可按保存的偏好直接转入后台。卡片支持最小化、暂停、继续和打开已完成的文件。
+- **浏览器扩展**：Chrome 和 Edge 的 Manifest V3 扩展支持下载接管、媒体嗅探、批量发送和站点链接抓取。网页视频浮条可自由拖动，并按站点记忆位置。
 
-### 1. IDM 经典高速下载引擎
-- **动态多线程分片加速（1~32 线程）**：基于 HTTP `Range` 分片并行下载，支持**动态分片窃取（Work Stealing）**——已完成线程自动拆分剩余最大分片继续加速。
-- **真断点续传**：分片状态持久化至本地 SQLite (`data/novaidm.db`)，暂停或重启软件后无缝续传。
-- **IDM 经典可视化分片进度条 & 实时速度曲线**：支持独立下载详情窗口与底部实时速度折线图。
-- **平滑限速器**：支持全局限速与单任务独立限速（KB/s）。
-- **HLS / M3U8 视频流下载**：自动检测 `.m3u8` 流媒体并调用本地 `ffmpeg`（或内置分片拉取）合并为 `.mp4`。
-- **批量下载 & 站点链接抓取**：支持通配符范围（如 `https://example.com/file_[01-20].zip`）以及整页链接/图片/音视频抓取。
-- **智能分类与计划任务**：自动按压缩文件、文档、音乐、视频、程序、图片分类归档，支持定时下载、并发队列、系统托盘最小化、剪贴板链接自动嗅探与 MD5/SHA256 校验。
+## 安装与运行
 
-### 2. Chrome / Edge 浏览器扩展程序（Manifest V3）
-- **自动接管浏览器下载**：拦截下载并自动附带站点 `Cookie`、`Referer`、`User-Agent` 发给本地 NovaIDM；若本地软件未启动则自动无缝降级回浏览器原生下载。
-- **网页音视频嗅探 + 经典悬浮下载条**：实时嗅探页面 `MP4 / M3U8 / WebM / FLV / MP3` 等媒体请求，在视频播放器右上角浮现 IDM 风格悬浮下载条（Shadow DOM 隔离，不破坏原网页样式）。
-- **右键菜单与整页抓取**：支持右键下载链接/媒体/抓取页面全部链接。
-- **扩展内直连 GPT 优选最佳视频**：面对页面嗅探出的多个分片或清晰度，一键让 GPT 识别主视频最高清晰度并智能命名。
+需要 Python 3.10 或更新版本、支持项目 Vite 版本的 Node.js 和 npm，以及 Edge WebView2 Runtime。前端编译结果位于 `web/dist`。
 
-### 3. GPT 大模型深度集成
-- **自由切换任意模型**：在 `设置 -> GPT 模型配置` 中支持 OpenAI (`gpt-4o`, `gpt-4.1`, `gpt-5` 等)、DeepSeek、Ollama 本地模型或任意 OpenAI 兼容中转地址，支持一键拉取模型列表与连接测试。
-- **内置流式 AI 下载助手侧边栏**：支持自然语言直接控制下载器（Function Calling），例如：*"暂停所有视频下载"*、*"把限速设为 2048 KB/s"*、*"新建下载 https://..."*。
-- **AI 智能命名 & 安全风险评估**：新建下载或扩展嗅探时，结合网页标题与 URL 自动生成清晰文件名、推荐分类并评估链接安全风险。
-- **AI 杂乱文本链接提取**：在批量下载中粘贴任意网页文字/分享帖，GPT 自动筛选出有效下载链接并过滤广告。
-- **AI 本地文件内容摘要**：右键已完成下载的文档/PDF/代码/日志/网页文件，一键生成结构化中文内容总结。
+在项目根目录运行以下 PowerShell 命令。
 
----
+```powershell
+python -m pip install -r requirements.txt
+Push-Location web
+npm ci
+npm run build
+Pop-Location
+```
 
-## 快速开始
+双击 `启动NovaIDM.bat`，或运行下列命令启动桌面版。
 
-### 第一步：启动本地桌面软件
-- **直接双击**：运行 `D:\IDM\ai_idm\启动NovaIDM.bat`
-- **命令行启动**：
-  ```powershell
-  python D:\IDM\ai_idm\run.py
-  ```
-- 启动后软件会自动在本地开启桥接服务 `http://127.0.0.1:17890`（浏览器直接访问该地址也可打开内置 Web 控制台）。
+```powershell
+.\启动NovaIDM.bat
+python run.py
+```
 
-### 第二步：在 Chrome / Edge 中加载浏览器扩展
-1. 打开 Chrome 地址栏输入 `chrome://extensions/`（或 Edge 输入 `edge://extensions/`）。
-2. 开启右上角的 **「开发者模式」**。
-3. 点击 **「加载已解压的扩展程序」**（Load unpacked）。
-4. 选择目录：`D:\IDM\ai_idm\extension`。
-5. 点击浏览器工具栏上的 NovaIDM 图标，确认右上角显示 **在线 🟢** 即表示与本地桌面端连接成功。
+启动 PyQt5 备用界面。
 
-### 第三步：配置 GPT 模型
-1. 在桌面端点击顶部工具栏 **「设置」 -> 「GPT 模型」**。
-2. 选择提供商（OpenAI / DeepSeek / Ollama / 自定义），填写 `Base URL`、`API Key` 与 `Model`（也可设置系统环境变量 `OPENAI_API_KEY` 与 `OPENAI_BASE_URL`）。
-3. 点击 **「测试连接」** 验证可用后保存即可。
+```powershell
+python run.py --legacy-qt
+```
 
----
+应用启动后，可用浏览器访问本地 Web 控制台，默认地址为 `http://127.0.0.1:17890/`。
 
-## 打包为独立 Windows `.exe` 软件
-双击运行 `D:\IDM\ai_idm\build_exe.bat`，脚本将调用本机已安装的 `PyInstaller` 将程序打包到 `D:\IDM\ai_idm\dist\NovaIDM\NovaIDM.exe`。
+## 安装 Chrome / Edge 扩展
+
+1. 打开 `chrome://extensions` 或 `edge://extensions`，开启开发者模式。
+2. 选择「加载已解压的扩展程序」，打开项目中的 `extension` 目录。
+3. 在桌面端的「设置 → 浏览器扩展」查看桥接端口和令牌。在扩展的「设置」页填入并测试连接。
+4. 在扩展设置中启用下载接管或视频浮条。桌面端可在「设置 → 文件类型拦截」调整接管规则和是否显示下载确认窗口。
+
+## 打包与测试
+
+构建前端后，从项目根目录运行 Windows 打包脚本。
+
+```powershell
+python -m pip install pyinstaller
+.\build_exe.bat
+```
+
+在项目根目录运行下载引擎、桥接、桌面弹窗和扩展测试。
+
+```powershell
+python -u tests/test_core.py
+node tests/test_floating_drag.js
+node tests/test_douyin_extension.js
+```

@@ -7,6 +7,8 @@ export interface NativeDesktopApi {
   minimize: () => Promise<void>;
   toggle_maximize: () => Promise<boolean>;
   close: () => Promise<void>;
+  resize_popup?: (width: number, height: number) => Promise<void>;
+  show_main_window?: () => Promise<void>;
   is_maximized: () => Promise<boolean>;
   select_directory: (initialDir?: string) => Promise<string>;
   select_file: (title?: string, initialPath?: string, fileTypes?: string[]) => Promise<string>;

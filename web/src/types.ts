@@ -42,8 +42,6 @@ export interface DownloadTask {
   schedule_at: string;
   sha256: string;
   md5: string;
-  ai_summary: string;
-  ai_risk_note: string;
   created_at: number;
   completed_at: number;
   segments: SegmentState[];
@@ -61,17 +59,6 @@ export interface CategoryRule {
   builtin: boolean;
 }
 
-export interface GPTConfig {
-  enabled: boolean;
-  provider: string;
-  base_url: string;
-  api_key: string;
-  model: string;
-  temperature: number;
-  timeout: number;
-  auto_ai_rename: boolean;
-  system_prompt: string;
-}
 
 export interface AppConfig {
   download_dir: string;
@@ -94,7 +81,6 @@ export interface AppConfig {
   show_dialog_on_browser_capture: boolean;
   ffmpeg_path: string;
   category_dirs: Record<string, string>;
-  gpt: GPTConfig;
   categories: CategoryRule[];
   temp_dir: string;
   use_server_timestamp: boolean;
@@ -107,7 +93,6 @@ export interface AppConfig {
   // Server-provided read-only helpers
   ffmpeg_detected?: string;
   extension_dir?: string;
-  gpt_configured?: boolean;
   default_intercept_extensions?: string[];
 }
 
@@ -139,28 +124,12 @@ export interface BrowserDownloadPrefill {
   extra_headers?: Record<string, string>;
 }
 
-export interface AIActionRecord {
-  name?: string;
-  tool?: string;
-  args?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-}
-
-export interface AIMessage {
-  id: string;
-  role: "user" | "assistant" | "action";
-  content: string;
-  actions?: AIActionRecord[];
-  created_at?: number;
-}
 
 export interface BatchCandidate {
   url: string;
   filename: string;
   category: string;
   label?: string;
-  risk?: string;
-  note?: string;
   selected: boolean;
 }
 

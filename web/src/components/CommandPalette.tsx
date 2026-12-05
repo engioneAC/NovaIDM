@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowDownToLine,
   Globe,
@@ -8,7 +8,6 @@ import {
   Puzzle,
   Search,
   Settings,
-  Sparkles,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
 import type { DownloadTask } from "@/types";
@@ -25,7 +24,6 @@ interface CommandPaletteProps {
   onOpenBatch: () => void;
   onOpenSettings: () => void;
   onOpenExtension: () => void;
-  onToggleAi: () => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
 }
@@ -41,7 +39,6 @@ export function CommandPalette({
   onOpenBatch,
   onOpenSettings,
   onOpenExtension,
-  onToggleAi,
   onPauseAll,
   onResumeAll,
 }: CommandPaletteProps) {
@@ -121,7 +118,6 @@ export function CommandPalette({
             {[
               { label: "新建下载", icon: Plus, run: () => onOpenAddWithUrl() },
               { label: "批量导入与抓取", icon: Globe, run: onOpenBatch },
-              { label: "打开 AI 助手", icon: Sparkles, run: onToggleAi },
               { label: "偏好设置", icon: Settings, run: onOpenSettings },
               { label: "全部暂停", icon: Pause, run: onPauseAll },
               { label: "恢复全部", icon: Play, run: onResumeAll },

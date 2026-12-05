@@ -1,5 +1,5 @@
 PyQt5>=5.15.0
-pywebview>=5.3.0
+pywebview>=6.2.1,<7
 pystray>=0.19.5
 fastapi>=0.110.0
 uvicorn>=0.30.0

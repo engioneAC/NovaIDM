@@ -14,7 +14,6 @@
     <div id="nova-streams" class="nova-dropdown" hidden>
       <div class="nova-actions">
         <button class="nova-all" type="button">⬇ 下载全部</button>
-        <button class="nova-ai" type="button">✨ GPT 选最佳</button>
       </div>
       <div class="nova-status" role="status"></div>
       <ul class="nova-list"></ul>
@@ -27,7 +26,6 @@
   const close = panel.querySelector(".nova-close");
   const dropdown = panel.querySelector(".nova-dropdown");
   const downloadAll = panel.querySelector(".nova-all");
-  const ai = panel.querySelector(".nova-ai");
   const status = panel.querySelector(".nova-status");
   const list = panel.querySelector(".nova-list");
 
@@ -38,8 +36,6 @@
   let titleHint = "";
   let mediaRevision = 0;
   let streams = [];
-  let selected;
-  let aiBusy = false;
   let batchBusy = false;
   let styled = false;
   let frame = 0;
@@ -76,7 +72,6 @@
     titleHint = "";
     sniffed = [];
     mediaRevision += 1;
-    selected = undefined;
     dismissed = false;
     requestPageMedia();
     const revision = mediaRevision;
@@ -318,12 +313,9 @@
     }
     const label = document.createElement("span");
     label.className = "nova-filename";
-    const recommended = selected?.url === item.url;
     const title = item.display_title || item.filename?.replace(/\.[a-z0-9]{1,6}$/i, "") || item.url;
-    const filename = (recommended && selected.filename) || item.filename;
     label.textContent = title;
-    button.title = filename || item.url;
-    button.classList.toggle("nova-recommended", recommended);
+    button.title = item.filename || item.url;
     const size = document.createElement("span");
     size.className = "nova-size";
     size.textContent = sizeLabel(item.size);
@@ -331,7 +323,7 @@
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {
-        await send("SEND_DOWNLOAD", {item: {...item, filename}});
+        await send("SEND_DOWNLOAD", {item});
         status.textContent = "已发送至 NovaIDM";
       } catch (error) {
         status.textContent = error.message;
@@ -344,7 +336,6 @@
   }
 
   function renderStreams() {
-    ai.disabled = aiBusy || !streams.length;
     downloadAll.disabled = batchBusy || !streams.length;
     list.replaceChildren(...streams.map(rowFor));
     if (!streams.length) {
@@ -516,26 +507,6 @@
     } finally {
       batchBusy = false;
       downloadAll.disabled = !streams.length;
-      scheduleUpdate();
-    }
-  });
-
-  ai.addEventListener("click", async () => {
-    const candidates = streams.slice();
-    aiBusy = true;
-    ai.disabled = true;
-    status.textContent = "GPT 正在分析媒体…";
-    try {
-      const result = await send("AI_RECOMMEND_MEDIA", {media: candidates});
-      const item = candidates.find(({url}) => url === result.best_url) || candidates[result.best_index];
-      if (!item) throw new Error("GPT 未返回可用的推荐");
-      selected = {url: item.url, filename: result.suggested_filename};
-      status.textContent = result.reason || "已高亮 GPT 推荐的媒体";
-    } catch (error) {
-      status.textContent = error.message;
-    } finally {
-      aiBusy = false;
-      renderStreams();
       scheduleUpdate();
     }
   });

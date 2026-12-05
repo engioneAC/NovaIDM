@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import {
   AlertCircle,
   AppWindow,
@@ -39,8 +39,6 @@ interface SidebarProps {
   onChangeSpeedLimit: (kbps: number) => void;
   bridgeOnline: boolean;
   bridgePort: number;
-  gptConfigured: boolean;
-  gptModel: string;
   onOpenBatch: () => void;
   onOpenExtension: () => void;
   onOpenSettings: () => void;
@@ -103,8 +101,6 @@ export function Sidebar({
   onChangeSpeedLimit,
   bridgeOnline,
   bridgePort,
-  gptConfigured,
-  gptModel,
   onOpenBatch,
   onOpenExtension,
   onOpenSettings,
@@ -294,7 +290,7 @@ export function Sidebar({
           onClick={onOpenExtension}
           title={
             bridgeOnline
-              ? `桥接在线 · 127.0.0.1:${bridgePort}${gptConfigured ? ` · ${gptModel}` : ""}`
+              ? `桥接在线 · 127.0.0.1:${bridgePort}`
               : "桥接连接中断"
           }
           className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"

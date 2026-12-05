@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Copy,
   Minus,
@@ -6,21 +6,17 @@ import {
   Moon,
   Plus,
   Search,
-  Sparkles,
   Square,
   Sun,
   X,
 } from "lucide-react";
 import { Button, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/primitives";
 import { getNativeApi, isDesktopShell } from "@/lib/native";
-import { cn } from "@/lib/utils";
 
 interface TitleBarProps {
   searchQuery: string;
   onOpenCommand: () => void;
   onOpenAdd: () => void;
-  aiOpen: boolean;
-  onToggleAi: () => void;
   themePref: "light" | "dark" | "system";
   onCycleTheme: () => void;
 }
@@ -29,8 +25,6 @@ export function TitleBar({
   searchQuery,
   onOpenCommand,
   onOpenAdd,
-  aiOpen,
-  onToggleAi,
   themePref,
   onCycleTheme,
 }: TitleBarProps) {
@@ -96,25 +90,8 @@ export function TitleBar({
         </button>
       </div>
 
-      {/* Right: AI toggle, Theme switch, Primary Add CTA, Native Win11 controls */}
+      {/* Right: Theme switch, Primary Add CTA, Native Win11 controls */}
       <div className="flex h-full shrink-0 items-center gap-1">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={onToggleAi}
-              aria-label="AI 助手"
-              className={cn(
-                aiOpen &&
-                  "bg-blue-500/12 text-blue-600 hover:bg-blue-500/18 dark:bg-blue-400/15 dark:text-blue-400"
-              )}
-            >
-              <Sparkles className="h-3.5 w-3.5" strokeWidth={1.6} />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>AI 助手 (Ctrl+I)</TooltipContent>
-        </Tooltip>
 
         <Tooltip>
           <TooltipTrigger asChild>

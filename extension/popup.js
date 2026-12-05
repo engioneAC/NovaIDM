@@ -1,7 +1,6 @@
 const byId = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const notice = byId("notice");
-const recommend = byId("recommend");
 const downloadMedia = byId("download-media");
 const mediaList = byId("media-list");
 const taskList = byId("task-list");
@@ -21,15 +20,11 @@ let currentPanel = "media";
 let media = [];
 let links = [];
 let visibleLinks = [];
-let recommendation;
-let recommendBusy = false;
 let mediaBatchBusy = false;
 let batchBusy = false;
 let tasksRevision = 0;
 let statusRevision = 0;
 const selectedLinks = new Set();
-const renames = new Map();
-const renaming = new Set();
 const taskActions = new Set();
 
 async function send(type, data = {}) {
@@ -106,32 +101,16 @@ function downloadButton(item, filename, text = "下载") {
   return node;
 }
 
-function renderRecommendation() {
-  const box = byId("recommendation");
-  const item = media.find(({url}) => url === recommendation?.item.url);
-  box.hidden = !item;
-  box.replaceChildren();
-  if (!item) return;
-  const {filename, reason} = recommendation;
-  const heading = element("p", "file-name", filename || item.filename || item.url);
-  const detail = element("p", "", reason || "GPT 已选出推荐媒体。");
-  box.append(heading, detail, downloadButton(item, filename || item.filename, "下载推荐媒体"));
-}
-
 function renderMedia() {
-  recommend.disabled = recommendBusy || !media.length;
   downloadMedia.disabled = mediaBatchBusy || !media.length;
-  recommend.textContent = recommendBusy ? "GPT 正在分析媒体…" : "✨ GPT 推荐最佳视频";
   if (!media.length) {
     mediaList.replaceChildren(element("li", "empty", "当前标签页暂无媒体。播放视频或音频后再查看。"));
     return;
   }
 
   mediaList.replaceChildren(...media.map((item) => {
-    const renamed = renames.get(item.url);
-    const picked = recommendation?.item.url === item.url;
-    const filename = renamed?.filename || (picked && recommendation.filename) || item.filename;
-    const card = element("li", picked ? "card picked" : "card");
+    const filename = item.filename;
+    const card = element("li", "card");
     const header = element("div", "file-head");
     const format = mediaFormat(item);
     const badge = element("span", "file-badge", format || (item.kind === "audio" ? "音频" : "视频"));
@@ -151,31 +130,8 @@ function renderMedia() {
     if (item.is_active) badges.append(element("span", "file-badge media-active", "当前播放"));
     else if (item.is_prefetched) badges.append(element("span", "file-badge media-prefetch", "预加载"));
     card.append(header, badges);
-    if (picked) card.append(element("div", "meta", "GPT 推荐"));
-    if (renamed) {
-      const details = [renamed.filename, renamed.category, renamed.risk_level, renamed.risk_note, renamed.reason].filter(Boolean);
-      if (details.length) card.append(element("div", "detail", details.join(" · ")));
-    }
-
     const actions = element("div", "actions file-actions");
-    const rename = button(renaming.has(item.url) ? "重命名中…" : "AI重命名", async () => {
-      if (renaming.has(item.url)) return;
-      renaming.add(item.url);
-      showNotice("");
-      renderMedia();
-      try {
-        const result = await send("AI_RENAME", {item: {...item, filename}});
-        if (!result.filename) throw new Error("GPT 未返回文件名");
-        renames.set(item.url, result);
-      } catch (error) {
-        showNotice(error.message, true);
-      } finally {
-        renaming.delete(item.url);
-        renderMedia();
-      }
-    });
-    rename.disabled = renaming.has(item.url);
-    actions.append(rename, downloadButton(item, filename));
+    actions.append(downloadButton(item, filename));
     card.append(actions);
     return card;
   }));
@@ -194,7 +150,6 @@ async function refreshMedia() {
   if (changed || !mediaList.childElementCount) {
     media = items;
     renderMedia();
-    renderRecommendation();
   }
 }
 
@@ -207,25 +162,6 @@ downloadMedia.addEventListener("click", async () => {
   });
   mediaBatchBusy = false;
   downloadMedia.disabled = !media.length;
-});
-
-recommend.addEventListener("click", async () => {
-  const candidates = media.slice();
-  recommendBusy = true;
-  showNotice("");
-  renderMedia();
-  try {
-    const result = await send("AI_RECOMMEND_MEDIA", {media: candidates});
-    const item = candidates.find(({url}) => url === result.best_url) || candidates[result.best_index];
-    if (!item) throw new Error("GPT 未返回可用的推荐");
-    recommendation = {item, filename: result.suggested_filename, reason: result.reason};
-    renderRecommendation();
-  } catch (error) {
-    showNotice(error.message, true);
-  } finally {
-    recommendBusy = false;
-    renderMedia();
-  }
 });
 
 function taskCard(task) {
@@ -260,6 +196,7 @@ function taskCard(task) {
     control.dataset.taskId = task.id;
     control.disabled = taskActions.has(task.id);
     actions.append(control);
+    actions.append(downloadButton(item, filename));
     card.append(actions);
   }
   return card;
@@ -293,10 +230,6 @@ function renderStatus(status) {
   connection.textContent = status.online ? "🟢 在线" : "🔴 离线";
   connection.classList.toggle("online", Boolean(status.online));
   connection.classList.toggle("offline", !status.online);
-  const model = byId("model");
-  model.hidden = !status.online || !status.gpt_configured;
-  model.textContent = status.gpt_model || "GPT 已配置";
-  model.title = model.textContent;
 }
 
 async function refreshStatus() {

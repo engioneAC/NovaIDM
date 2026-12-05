@@ -13,19 +13,18 @@ from PyQt5.QtCore import QObject, QPointF, QRectF, QSignalBlocker, QSize, Qt, QT
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QAction, QApplication, QButtonGroup, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
-    QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
+    QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
     QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QTableWidget,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 if __package__ == "ui":
-    from core.categories import EXT_TO_CATEGORY, format_eta, format_speed, sanitize_filename
+    from core.categories import EXT_TO_CATEGORY, format_eta, format_speed
     from core.downloader import compute_file_hashes
 else:
-    from ..core.categories import EXT_TO_CATEGORY, format_eta, format_speed, sanitize_filename
+    from ..core.categories import EXT_TO_CATEGORY, format_eta, format_speed
     from ..core.downloader import compute_file_hashes
 
-from .ai_panel import AIAssistantPanel
 from .dialogs import (
     AddDownloadDialog, BatchDownloadDialog, ExtensionGuideDialog, ScheduleDialog,
     SettingsDialog, category_labels, play_completion_sound,
@@ -451,6 +450,8 @@ class MainWindow(QMainWindow):
 
     def handle_browser_download_request(self, payload):
         """FastAPI callback. It can be called from any non-Qt thread."""
+        if self.bridge is not None and payload.get("popup_id"):
+            self.bridge.discard_popup(payload["popup_id"])
         self.signals.on_browser_download_request(payload)
 
     def _build_actions(self):
@@ -467,7 +468,6 @@ class MainWindow(QMainWindow):
         self.pause_action = make("暂停", lambda: self._operate(self.engine.pause_task))
         self.pause_all_action = make("全部暂停", self._pause_all)
         self.delete_action = make("删除", lambda: self._delete(False), "Delete")
-        self.ai_action = make("✦ AI 助手", self._toggle_ai, checkable=True)
         self.theme_action = make("深色", self._toggle_theme)
 
     def _make_action_button(self, action, object_name="headerGhost"):
@@ -592,7 +592,6 @@ class MainWindow(QMainWindow):
         top_row.addWidget(vdiv)
         top_row.addSpacing(4)
 
-        top_row.addWidget(self._make_action_button(self.ai_action, "aiToggle"))
         top_row.addSpacing(4)
         new_btn = QPushButton("+ 新建下载", objectName="primaryPill")
         new_btn.setCursor(Qt.PointingHandCursor)
@@ -792,13 +791,7 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(canvas)
         self.splitter.setStretchFactor(1, 1)
 
-        # ── Right Notion AI Panel ─────────────────────────────────────────────
-        self.assistant = AIAssistantPanel(self.engine, self.gpt_service, self.selected_task_id)
-        self.assistant.collapse_requested.connect(lambda: self.ai_action.setChecked(False))
-        self.ai_action.toggled.connect(self.assistant.setVisible)
-        self.splitter.addWidget(self.assistant)
-        self.assistant.hide()
-        self.splitter.setSizes([232, 1088, 340])
+        self.splitter.setSizes([232, 1088])
 
     def _build_status(self):
         status = self.statusBar()
@@ -810,9 +803,6 @@ class MainWindow(QMainWindow):
         self.bridge_status.setObjectName("badge")
         self.bridge_status.clicked.connect(self._retry_bridge)
         status.addPermanentWidget(self.bridge_status)
-        self.gpt_status = plain_label()
-        self.gpt_status.setObjectName("badge")
-        status.addPermanentWidget(self.gpt_status)
         self.speed_limit = QComboBox()
         self.speed_limit.setAccessibleName("全局限速")
         self.speed_limit.addItem("不限速", 0)
@@ -982,9 +972,6 @@ class MainWindow(QMainWindow):
 
         self._refresh_bridge_status()
 
-        gpt_ok = self.gpt_service.is_configured()
-        self.gpt_status.setText(f"✦ {self.config_manager.config.gpt.model}" if gpt_ok else "GPT 未配置")
-        self._set_badge_state(self.gpt_status, "ai" if gpt_ok else "")
 
         self._sync_limit()
         if self._browser_queue and QApplication.activeModalWidget() is None:
@@ -1235,19 +1222,6 @@ class MainWindow(QMainWindow):
     def _extension(self):
         self._run_dialog(ExtensionGuideDialog(self.config_manager, self.bridge, self))
 
-    def _toggle_ai(self, checked):
-        if checked:
-            self._focus_assistant()
-
-    def _focus_assistant(self):
-        self.ai_action.setChecked(True)
-        self.assistant.show()
-        sizes = self.splitter.sizes()
-        if sizes[2] < 310:
-            width = max(320, min(400, self.width() // 3))
-            self.splitter.setSizes([sizes[0], max(420, self.width() - sizes[0] - width), width])
-        self.assistant.input.setFocus(Qt.OtherFocusReason)
-
     def _apply_theme(self):
         theme = self.config_manager.config.theme
         set_active_theme(theme)
@@ -1272,7 +1246,6 @@ class MainWindow(QMainWindow):
         self.brand_icon.setPixmap(_brand_monogram(dark))
         self.theme_action.setText("☀" if dark else "☾")
         self.theme_action.setToolTip("切换为浅色（Notion 暖白）" if dark else "切换为深色（Notion 炭黑）")
-        self.assistant.refresh_theme()
         self.tree.viewport().update()
         self.table.viewport().update()
         self.segments.update()
@@ -1368,9 +1341,6 @@ class MainWindow(QMainWindow):
         add("复制下载链接", lambda: QApplication.clipboard().setText(task.url))
         add("计算 MD5 / SHA256 校验和", lambda: self._hashes(task_id), complete)
         menu.addSeparator()
-        gpt = self.gpt_service.is_configured()
-        add("✦ AI 智能重命名", lambda: self._rename_task(task_id), gpt and not active and task.status != "queued")
-        add("✦ AI 总结文件内容", lambda: self._summarize(task_id), complete and gpt)
         menu.addSeparator()
         add("删除任务（保留文件）", lambda: self._delete(False, ids))
         add("删除任务及本地文件", lambda: self._delete(True, ids))
@@ -1434,65 +1404,6 @@ class MainWindow(QMainWindow):
             show, lambda error: self.statusBar().showMessage(f"计算校验和失败：{error}", 6500),
         )
 
-    def _rename_task(self, task_id):
-        task = self.engine.get_task(task_id)
-        if task is None or task.status in ACTIVE_STATUSES or task.status == "queued":
-            return
-        self.statusBar().showMessage("GPT 正在建议文件名…")
-
-        def show(result):
-            current = self.engine.get_task(task_id)
-            if current is None:
-                self.statusBar().clearMessage()
-                return
-            suggested = result.get("filename") or current.filename
-            prompt = QInputDialog(self)
-            prompt.setWindowTitle("AI 智能重命名")
-            note = result.get("risk_note") or result.get("reason")
-            prompt.setLabelText("确认文件名")
-            prompt.setTextValue(suggested)
-            self.statusBar().clearMessage()
-            accepted = self._run_dialog(prompt) == QDialog.Accepted
-            if not accepted:
-                return
-            value = prompt.textValue().strip()
-            if not value:
-                return
-            name = sanitize_filename(value)
-            category = result.get("category", "")
-            changed = self.engine.get_task(task_id)
-            if not changed or changed.status in ACTIVE_STATUSES or changed.status == "queued":
-                self.statusBar().showMessage("任务状态已变化，请暂停后再重命名", 6500)
-                return
-            target = Path(changed.save_dir, name)
-            path_key = str(target.resolve()).casefold()
-            occupied = any(str(other.file_path.resolve()).casefold() == path_key
-                           for other in self.engine.get_all_tasks() if other.id != task_id)
-            part = target.with_name(f"{name}.novaidm.part")
-            if name.casefold() != changed.filename.casefold() and (occupied or target.exists() or part.exists()):
-                self.statusBar().showMessage("目标文件名已存在", 6500)
-                return
-            labels = category_labels(self.config_manager.config)
-            if self.engine.rename_task_file(task_id, name, category if category in labels else ""):
-                if note:
-                    self.engine.update_task_ai_info(task_id, ai_risk_note=str(note))
-                self.statusBar().showMessage(f"已重命名：{name}", 5000)
-                self._refresh()
-            else:
-                self.statusBar().showMessage("无法重命名任务", 6500)
-
-        self.jobs.submit(
-            self.gpt_service.suggest_filename_and_category(
-                task.url, page_title=task.page_title, current_filename=task.filename,
-                mime_type=task.mime_type, total_size=task.total_size,
-            ),
-            show, lambda error: self.statusBar().showMessage(f"GPT 重命名建议失败：{error}", 6500),
-        )
-
-    def _summarize(self, task_id):
-        self._focus_assistant()
-        self.assistant.summarize_task(task_id)
-
     def _quit(self):
         self._quitting = True
         self.close()
@@ -1524,7 +1435,6 @@ class MainWindow(QMainWindow):
         for dialog in tuple(self._progress_dialogs.values()):
             dialog.close()
         self.jobs.cancel_all()
-        self.assistant.stop()
         self.tray.hide()
         self.engine.remove_listener(self.signals.on_engine_event)
         try:

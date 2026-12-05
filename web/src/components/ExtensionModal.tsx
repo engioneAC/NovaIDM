@@ -1,4 +1,3 @@
-import React from "react";
 import { Copy, FolderOpen, Puzzle } from "lucide-react";
 import {
   Button,

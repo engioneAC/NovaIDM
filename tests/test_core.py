@@ -12,11 +12,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from aiohttp import web
 import httpx
+from websockets.sync.client import connect
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
@@ -425,17 +427,45 @@ def test_segmented_download_pause_resume_and_bridge() -> None:
                         assert ping_data["gpt_configured"] is True
 
                         # Dialog handoff from browser extension
-                        r_dl = client.post(
-                            f"{base}/api/downloads",
-                            json={
-                                "url": "https://example.com/video.mp4",
-                                "filename": "video.mp4",
-                                "show_dialog": True,
-                            },
-                        )
+                        capture = {
+                            "url": "https://example.com/video.mp4",
+                            "audio_url": "https://example.com/audio.m4a",
+                            "filename": "video.mp4",
+                            "quality_label": "1080p",
+                            "referer": "https://example.com/",
+                            "show_dialog": True,
+                        }
+                        with patch.object(bridge, "broadcast_event", wraps=bridge.broadcast_event) as broadcast:
+                            r_dl = client.post(f"{base}/api/downloads", json=capture)
+                            broadcast.assert_not_called()
                         assert r_dl.status_code == 200
                         assert r_dl.json()["status"] == "dialog_opened"
                         assert len(received_dialogs) == 1
+                        popup_id = received_dialogs[0]["popup_id"]
+                        popup_url = f"{base}/api/popups/{popup_id}"
+                        pending = client.get(popup_url)
+                        assert pending.status_code == 200
+                        assert pending.headers["cache-control"] == "no-store"
+                        assert all(pending.json()[key] == value for key, value in capture.items())
+                        with bridge._popup_lock:
+                            bridge._pending_popups[popup_id]["expires_at"] = 0
+                        assert client.get(popup_url).status_code == 404
+                        assert client.get(f"{base}/api/popups/unknown").status_code == 404
+
+                        # Pure Web Console receives the capture when no native callback is installed.
+                        with patch.object(bridge, "on_browser_download_request", None):
+                            with connect(base.replace("http://", "ws://") + "/ws/events",
+                                         sock=socket.create_connection(("127.0.0.1", cfg_mgr.config.bridge_port), 3)) as ws:
+                                fallback = client.post(f"{base}/api/downloads", json=capture)
+                                assert fallback.json()["status"] == "dialog_opened"
+                                for _ in range(12):
+                                    event = json.loads(ws.recv(timeout=3))
+                                    if event["event"] == "browser_download_requested":
+                                        assert event["data"]["audio_url"] == capture["audio_url"]
+                                        assert "popup_id" not in event["data"]
+                                        break
+                                else:
+                                    raise AssertionError("Web Console did not receive the browser capture")
 
                         # Direct add without dialog
                         r_dl2 = client.post(
@@ -497,6 +527,72 @@ def test_segmented_download_pause_resume_and_bridge() -> None:
                 engine.shutdown()
     finally:
         servers.stop()
+
+
+def test_standalone_popup_window() -> None:
+    import webview
+    from webview.event import Event
+    from desktop_shell import MicaDesktopShell, PopupApi
+
+    with tempfile.TemporaryDirectory() as directory:
+        config = ConfigManager(Path(directory) / "config.json")
+        config.config.theme = "dark"
+        bridge = Mock()
+        shell = MicaDesktopShell(APP_ROOT, config, None, None, bridge)
+        shell.window = Mock()
+        shell._popup_ready.set()
+
+        popup = Mock(native=None)
+        popup.events.shown = Event(popup)
+        popup.events.shown.set()
+        popup.events.closed = Event(popup, should_lock=True)
+        popup.destroy.side_effect = popup.events.closed.set
+        popup.create_file_dialog.return_value = [directory]
+        focused = threading.Event()
+        worker_ids = []
+
+        def create_popup(**kwargs):
+            worker_ids.append(threading.get_ident())
+            return popup
+
+        with patch.object(webview, "create_window", side_effect=create_popup) as create, \
+                patch.object(shell, "_get_hwnd", side_effect=lambda window=None: 321 if window is popup else 123), \
+                patch("desktop_shell._windows_build_number", return_value=22631), \
+                patch("desktop_shell.apply_windows_mica", return_value=True) as apply_mica, \
+                patch("desktop_shell._bring_hwnd_to_front", side_effect=lambda _hwnd: focused.set()) as front, \
+                patch.object(shell, "show_window") as show_main:
+            shell._on_browser_download_request({"popup_id": "test-capture"})
+            assert focused.wait(timeout=3)
+            assert worker_ids and worker_ids[0] != threading.get_ident()
+            show_main.assert_not_called()
+            shell.window.show.assert_not_called()
+            front.assert_called_once_with(321)
+            args = create.call_args.kwargs
+            assert args["title"] == "新建下载 · NovaIDM"
+            assert (args["width"], args["height"], args["min_size"]) == (540, 540, (420, 190))
+            assert args["frameless"] and args["transparent"] and not args["easy_drag"]
+            assert parse_qs(urlsplit(args["url"]).query) == {"mode": ["popup"], "popupId": ["test-capture"]}
+            apply_mica.assert_called_once_with(321, dark=True, form=None)
+
+            api = args["js_api"]
+            assert isinstance(api, PopupApi)
+            api.minimize()
+            api.resize_popup(460, 220)
+            assert api.select_directory(directory) == directory
+            assert api.set_theme("light")
+            apply_mica.assert_called_with(321, dark=False, form=None)
+            api.close()
+            popup.minimize.assert_called_once_with()
+            popup.resize.assert_called_once_with(460, 220)
+            popup.create_file_dialog.assert_called_once_with(webview.FileDialog.FOLDER, directory=directory)
+            popup.destroy.assert_called_once_with()
+            shell.window.minimize.assert_not_called()
+            shell.window.destroy.assert_not_called()
+            assert not shell._popups
+            bridge.discard_popup.assert_called_once_with("test-capture")
+            api.show_main_window()
+            show_main.assert_called_once_with()
+    print("[PASS] Standalone popup creation, native API routing and cleanup")
 
 
 def test_bridge_startup_and_system_routes() -> None:
@@ -605,8 +701,8 @@ def test_ui_smoke_offscreen() -> None:
             )
             d_batch = BatchDownloadDialog(engine, gpt)
             d_settings = SettingsDialog(cfg_mgr, engine, gpt)
-            assert d_settings.tabs.count() == 7, f"Expected 7 settings pages, got {d_settings.tabs.count()}"
-            assert d_settings.nav.count() == 7, f"Expected 7 nav items, got {d_settings.nav.count()}"
+            assert d_settings.tabs.count() == 6, f"Expected 6 settings pages, got {d_settings.tabs.count()}"
+            assert d_settings.nav.count() == 6, f"Expected 6 nav items, got {d_settings.nav.count()}"
             d_sched = ScheduleDialog(cfg_mgr, engine)
             d_prog = DownloadProgressDialog(engine, task.id)
 
@@ -614,7 +710,7 @@ def test_ui_smoke_offscreen() -> None:
                 w.close()
             win._shutdown()
             app.processEvents()
-            print("[PASS] PyQt5 Desktop UI, DASH AddDownloadDialog & 7-page Fluent Settings smoke test")
+            print("[PASS] PyQt5 Desktop UI, DASH AddDownloadDialog & six-page Settings smoke test")
         finally:
             engine.shutdown()
 
@@ -988,6 +1084,7 @@ if __name__ == "__main__":
     test_dash_dual_track_ffmpeg_mux_via_bridge()
     test_segmented_download_pause_resume_and_bridge()
     test_extended_bridge_apis()
+    test_standalone_popup_window()
     test_bridge_startup_and_system_routes()
     test_ui_smoke_offscreen()
     print("\nALL NOVAIDM END-TO-END TESTS PASSED!")

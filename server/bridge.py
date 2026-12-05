@@ -258,6 +258,8 @@ class LocalBridgeServer:
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._media_lock = threading.Lock()
+        self._popup_lock = threading.Lock()
+        self._pending_popups: OrderedDict[str, dict] = OrderedDict()
         self._media: OrderedDict[
             tuple[int | str | None, str], tuple[float, Dict[str, Dict[str, Any]]]
         ] = OrderedDict()
@@ -269,6 +271,10 @@ class LocalBridgeServer:
         self._register_routes()
         self.app.add_middleware(CORSMiddleware, allow_origins=["*"],
                                 allow_methods=["*"], allow_headers=["*"])
+
+    def discard_popup(self, popup_id: str) -> None:
+        with self._popup_lock:
+            self._pending_popups.pop(popup_id, None)
 
     @property
     def is_running(self) -> bool:
@@ -830,6 +836,15 @@ class LocalBridgeServer:
                 raise HTTPException(502, f"抓取网页失败：{exc}") from exc
             return {"items": items}
 
+        @app.get("/api/popups/{popup_id}")
+        def get_download_popup(popup_id: str) -> JSONResponse:
+            with self._popup_lock:
+                entry = self._pending_popups.get(popup_id)
+                if entry is None or entry["expires_at"] <= time.monotonic():
+                    self._pending_popups.pop(popup_id, None)
+                    raise HTTPException(404, "下载确认已过期或不存在。")
+                return JSONResponse(entry["payload"], headers={"Cache-Control": "no-store"})
+
         @app.post("/api/downloads")
         def add_download(download: _DownloadRequest) -> Dict[str, Any]:
             data = download.engine_args()
@@ -838,8 +853,18 @@ class LocalBridgeServer:
             if show_dialog and (callback is not None or self._subscribers):
                 dialog_payload = {**data, "ext": download.ext, "show_dialog": True}
                 if callback is not None:
-                    callback(dialog_payload)
-                self.broadcast_event("browser_download_requested", dialog_payload)
+                    popup_id = secrets.token_urlsafe(24)
+                    with self._popup_lock:
+                        now = time.monotonic()
+                        while self._pending_popups and (
+                            len(self._pending_popups) >= 32
+                            or next(iter(self._pending_popups.values()))["expires_at"] <= now
+                        ):
+                            self._pending_popups.popitem(last=False)
+                        self._pending_popups[popup_id] = {"expires_at": now + 600, "payload": dialog_payload}
+                    callback({**dialog_payload, "popup_id": popup_id})
+                else:
+                    self.broadcast_event("browser_download_requested", dialog_payload)
                 return {"status": "dialog_opened", "url": data["url"]}
             task = self.engine.add_task(**data)
             return {"status": "added", "task": task.to_dict()}
@@ -1091,7 +1116,6 @@ _CONSOLE = """<!doctype html>
   h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.15; }
   .subtitle { margin: 4px 0 0; font-size: 14px; color: var(--ink-muted); }
   #notices { min-height: 20px; margin: 0 0 12px; font-size: 13px; color: var(--danger-fg); }
-  .panels { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 20px; align-items: start; }
   .card {
     background: var(--surface); border: 1px solid var(--hairline);
     border-radius: 12px; padding: 20px; box-shadow: var(--shadow-soft);
@@ -1159,22 +1183,6 @@ _CONSOLE = """<!doctype html>
     background: var(--canvas-soft); border: 1px solid var(--hairline);
     border-radius: 12px; color: var(--ink-muted); font-size: 14px;
   }
-  #messages {
-    display: grid; align-content: start; gap: 10px;
-    min-height: 220px; max-height: 440px; overflow: auto; padding: 4px 2px 14px;
-  }
-  .message {
-    max-width: 92%; padding: 10px 13px; border-radius: 10px; font-size: 14px;
-    line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0;
-    border: 1px solid var(--hairline); background: var(--surface); color: var(--ink-secondary);
-  }
-  .message.user { justify-self: end; background: var(--canvas-soft); color: var(--ink); }
-  .ai-welcome {
-    padding: 14px; border-radius: 10px; background: var(--canvas-soft);
-    border: 1px solid var(--hairline); font-size: 13.5px; color: var(--ink-muted);
-  }
-  .ai-welcome strong { display: block; color: var(--ink); margin-bottom: 4px; }
-  @media (max-width: 820px) { .panels { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -1195,11 +1203,10 @@ _CONSOLE = """<!doctype html>
   <div class="page-head">
     <div>
       <h1>下载工作台</h1>
-      <p class="subtitle">实时查看多线程分片下载进度，或使用内置 AI 助手管理任务。</p>
+      <p class="subtitle">实时查看多线程分片下载进度。</p>
     </div>
   </div>
   <p id="notices" role="alert"></p>
-  <div class="panels">
     <section class="card">
       <div class="card-head">
         <h2>下载任务</h2>
@@ -1217,28 +1224,11 @@ _CONSOLE = """<!doctype html>
       </div>
       <div id="tasks"></div>
     </section>
-    <section class="card">
-      <div class="card-head">
-        <h2>✦ NovaIDM AI</h2>
-      </div>
-      <div id="messages" role="log" aria-label="对话">
-        <div class="ai-welcome">
-          <strong>有什么可以帮你？</strong>
-          可以直接说「暂停所有任务」「查看当前下载状态」或粘贴链接进行审查。
-        </div>
-      </div>
-      <form id="chat-form">
-        <input id="question" required aria-label="消息" placeholder="向 AI 助手提问或下达指令…">
-        <button class="primary" type="submit">发送</button>
-      </form>
-    </section>
-  </div>
 </main>
 <script>
   const get = id => document.getElementById(id);
   const statuses = {queued:"排队中", probing:"探测中", downloading:"下载中", merging:"合并中",
     paused:"已暂停", completed:"已完成", error:"失败", scheduled:"已计划"};
-  const conversation = [];
   let connected = false, speed = 0, refreshTimer = null, retryDelay = 1000;
   let allTasks = [], activeFilter = "all";
 
@@ -1389,18 +1379,6 @@ _CONSOLE = """<!doctype html>
     finally { button.disabled = false; }
   }
 
-  function addMessage(role, text) {
-    const thread = get("messages");
-    const welcome = thread.querySelector(".ai-welcome");
-    if (welcome) welcome.remove();
-    const message = document.createElement("p");
-    message.className = "message " + role;
-    message.textContent = text;
-    thread.append(message);
-    thread.scrollTop = thread.scrollHeight;
-    return message;
-  }
-
   get("download-form").addEventListener("submit", event => {
     event.preventDefault();
     const input = get("download-link");
@@ -1408,27 +1386,6 @@ _CONSOLE = """<!doctype html>
       await request("/api/downloads", {url: input.value.trim(), show_dialog: false});
       input.value = "";
       scheduleRefresh();
-    });
-  });
-
-  get("chat-form").addEventListener("submit", event => {
-    event.preventDefault();
-    const input = get("question");
-    const text = input.value.trim();
-    if (!text) return;
-    operate(event.submitter, async () => {
-      const message = addMessage("user", text);
-      input.value = "";
-      try {
-        const result = await request("/api/ai/chat", {user_text: text, history: conversation.slice(-24)});
-        conversation.push({role: "user", content: text}, {role: "assistant", content: result.reply});
-        addMessage("assistant", result.reply);
-        scheduleRefresh();
-      } catch (error) {
-        message.remove();
-        if (!input.value) input.value = text;
-        throw error;
-      }
     });
   });
 

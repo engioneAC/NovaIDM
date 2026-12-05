@@ -1,7 +1,6 @@
 import type {
-  AIActionRecord,
-  AIMessage,
   AppConfig,
+  BrowserDownloadPrefill,
   DownloadTask,
   ProbeInfo,
 } from "@/types";
@@ -35,19 +34,14 @@ async function request<T>(
   return data as T;
 }
 
+async function requestConfig(method = "GET", body?: Partial<AppConfig>): Promise<AppConfig> {
+  const { gpt: _gpt, gpt_configured: _configured, ...config } =
+    await request<AppConfig & { gpt?: unknown; gpt_configured?: boolean }>("/api/config", { method, body });
+  return config;
+}
+
 export const api = {
-  ping: () =>
-    request<{
-      status: string;
-      app: string;
-      version: string;
-      pid: number;
-      active_downloads: number;
-      total_speed: number;
-      gpt_configured: boolean;
-      gpt_model: string;
-      port: number;
-    }>("/api/ping"),
+  getPopup: (id: string) => request<BrowserDownloadPrefill>(`/api/popups/${encodeURIComponent(id)}`),
 
   getTasks: () =>
     request<{ tasks: DownloadTask[]; total_speed: number }>("/api/tasks"),
@@ -82,7 +76,6 @@ export const api = {
     user_agent?: string;
     page_title?: string;
     mime_type?: string;
-    ai_risk_note?: string;
     extra_headers?: Record<string, string>;
     auto_start?: boolean;
     show_dialog?: boolean;
@@ -112,11 +105,6 @@ export const api = {
       `/api/tasks/${encodeURIComponent(id)}/schedule`,
       { body: { schedule_at } }
     ),
-  renameTask: (id: string, filename: string, category = "") =>
-    request<{ status: string; task: DownloadTask }>(
-      `/api/tasks/${encodeURIComponent(id)}/rename`,
-      { body: { filename, category } }
-    ),
   computeHashes: (id: string) =>
     request<{ status: string; md5: string; sha256: string }>(
       `/api/tasks/${encodeURIComponent(id)}/hash`,
@@ -128,9 +116,8 @@ export const api = {
   startQueue: () => request<{ status: string; count: number }>("/api/queue/start", { body: {} }),
   stopQueue: () => request<{ status: string; count: number }>("/api/queue/stop", { body: {} }),
 
-  getConfig: () => request<AppConfig>("/api/config"),
-  updateConfig: (patch: Partial<AppConfig>) =>
-    request<AppConfig>("/api/config", { method: "PUT", body: patch }),
+  getConfig: () => requestConfig(),
+  updateConfig: (patch: Partial<AppConfig>) => requestConfig("PUT", patch),
 
   batchExtract: (raw_text: string) =>
     request<{ items: Array<{ url: string; filename: string; category: string }> }>(
@@ -141,150 +128,4 @@ export const api = {
     request<{
       items: Array<{ url: string; filename: string; label?: string; category: string }>;
     }>("/api/batch/grab-webpage", { body: { url, extensions } }),
-
-  aiRename: (payload: {
-    url: string;
-    page_title?: string;
-    current_filename?: string;
-    mime_type?: string;
-    total_size?: number;
-  }) =>
-    request<{
-      filename?: string;
-      category?: string;
-      risk_level?: string;
-      risk_note?: string;
-      reason?: string;
-    }>("/api/ai/rename", { body: payload }),
-
-  aiExtractUrls: (raw_text: string) =>
-    request<{
-      items: Array<{ url: string; filename?: string; category?: string; risk?: string; note?: string }>;
-      summary?: string;
-    }>("/api/ai/extract-urls", { body: { raw_text } }),
-
-  aiSummarize: (taskId: string) =>
-    request<{ ok: boolean; summary?: string; error?: string }>(
-      `/api/ai/summarize/${encodeURIComponent(taskId)}`,
-      { body: {} }
-    ),
-
-  aiTest: (draft?: Record<string, unknown>) =>
-    request<{ ok: boolean; message?: string; model?: string; latency_ms?: number }>(
-      "/api/ai/test",
-      { body: draft ?? {} }
-    ),
-
-  aiModels: (draft?: Record<string, unknown>) =>
-    request<{ models: string[] }>("/api/ai/models", { body: draft ?? {} }),
-
-  aiHistory: () =>
-    request<{ messages: Array<{ role: string; content: string; created_at: number }> }>(
-      "/api/ai/history"
-    ),
-
-  aiClearHistory: () => request("/api/ai/history", { method: "DELETE" }),
-
-  async streamAiChat(
-    payload: {
-      user_text: string;
-      history: Array<{ role: string; content: string }>;
-      selected_task_id?: string;
-    },
-    handlers: {
-      onDelta: (chunk: string) => void;
-      onDone: (reply: string, actions: AIActionRecord[]) => void;
-      onError: (message: string) => void;
-    },
-    signal?: AbortSignal
-  ): Promise<void> {
-    const res = await fetch("/api/ai/chat/stream", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    });
-    if (!res.ok || !res.body) {
-      let detail = `AI 请求失败 (${res.status})`;
-      try {
-        const err = await res.json();
-        if (typeof err?.detail === "string") detail = err.detail;
-      } catch {
-        // ignore
-      }
-      handlers.onError(detail);
-      return;
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let finished = false;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data: ")) continue;
-        try {
-          const evt = JSON.parse(trimmed.slice(6));
-          if (evt.type === "delta" && typeof evt.content === "string") {
-            handlers.onDelta(evt.content);
-          } else if (evt.type === "done") {
-            finished = true;
-            handlers.onDone(evt.reply || "", evt.actions_executed || []);
-          } else if (evt.type === "error") {
-            finished = true;
-            handlers.onError(evt.detail || "AI 处理出错");
-          }
-        } catch {
-          // ignore partial JSON
-        }
-      }
-    }
-    if (!finished) {
-      handlers.onDone("", []);
-    }
-  },
 };
-
-export function parseStoredAiMessages(
-  rows: Array<{ role: string; content: string; created_at?: number }>
-): AIMessage[] {
-  const result: AIMessage[] = [];
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (row.role === "action") {
-      let parsed: AIActionRecord | null = null;
-      try {
-        parsed = JSON.parse(row.content);
-      } catch {
-        parsed = { name: "操作", result: { ok: true, message: row.content } };
-      }
-      const prev = result[result.length - 1];
-      if (prev && prev.role === "assistant") {
-        prev.actions = [...(prev.actions ?? []), parsed!];
-      } else {
-        result.push({
-          id: `hist-${i}`,
-          role: "action",
-          content: row.content,
-          actions: [parsed!],
-          created_at: row.created_at,
-        });
-      }
-    } else if (row.role === "user" || row.role === "assistant") {
-      result.push({
-        id: `hist-${i}`,
-        role: row.role,
-        content: row.content,
-        created_at: row.created_at,
-      });
-    }
-  }
-  return result;
-}

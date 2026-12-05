@@ -1131,16 +1131,6 @@ async function handleMessage(message, sender) {
           tab, storeId, !tab?.incognito || Boolean(storeId))));
       return post("/api/downloads/batch", {items, auto_start: true}, 15000);
     }
-    case "AI_RECOMMEND_MEDIA":
-      return post("/api/ai/recommend-media", {
-        page_url: tab?.url, page_title: tab?.title, media: message.media
-      }, 45000);
-    case "AI_RENAME": {
-      const {url, filename, mime_type, size} = message.item;
-      return post("/api/ai/rename", {
-        url, page_title: tab?.title, current_filename: filename, mime_type, total_size: size
-      }, 45000);
-    }
     case "GET_TASKS":
       return request(settings, "/api/tasks");
     case "TASK_ACTION":

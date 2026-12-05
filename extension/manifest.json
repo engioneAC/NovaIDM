@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NovaIDM 下载器与媒体嗅探",
-  "description": "将下载发送到 NovaIDM，嗅探媒体并使用 GPT 推荐视频。",
+  "description": "将下载发送到 NovaIDM并嗅探网页媒体。",
   "version": "1.0.0",
   "permissions": [
     "downloads",

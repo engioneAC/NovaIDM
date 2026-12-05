@@ -130,24 +130,16 @@
   font-variant-numeric: tabular-nums;
 }
 
-:host .nova-ai {
-  padding: 5px 11px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  background: #18181b;
-  color: #fafafa;
-}
-
-:host .nova-toggle:hover,
-:host .nova-ai:enabled:hover {
+:host .nova-toggle:hover {
   background: #27272a;
 }
 
 :host .nova-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
+  display: flex;
+}
+
+:host .nova-actions .nova-all {
+  flex: 1;
 }
 
 :host .nova-all {
@@ -226,11 +218,6 @@
 :host .nova-stream:hover {
   background: rgba(24, 24, 27, .055);
   border-color: rgba(24, 24, 27, .1);
-}
-
-:host .nova-recommended {
-  background: rgba(37, 99, 235, .08);
-  border-color: rgba(37, 99, 235, .24);
 }
 
 :host .nova-badges {

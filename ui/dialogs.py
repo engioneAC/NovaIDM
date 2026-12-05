@@ -8,7 +8,6 @@ from copy import deepcopy
 from dataclasses import MISSING
 from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 from PyQt5.QtCore import QPointF, QSignalBlocker, Qt, QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices, QPainter, QPen
@@ -163,17 +162,6 @@ def open_extension_directory(parent):
         _warning(parent, f"无法打开扩展目录：{EXTENSION_DIR}")
 
 
-def _risk_note(result):
-    level = result.get("risk_level") or result.get("risk") or ""
-    labels = {
-        "safe": "可见风险较低", "low": "低风险", "medium": "中风险",
-        "caution": "需核实来源", "high": "高风险", "unknown": "风险未知",
-    }
-    label = labels.get(str(level).lower(), str(level))
-    note = str(result.get("risk_note") or result.get("note") or result.get("reason") or "")
-    return " · ".join(part for part in (label, note) if part)
-
-
 def _add_task(engine, **options):
     """Reserve distinct names even for tasks whose output files do not exist yet."""
     url = options["url"]
@@ -208,20 +196,13 @@ class AddDownloadDialog(QDialog):
         super().__init__(parent)
         self.engine = engine
         self.config_manager = config_manager or getattr(engine, "config_manager", None)
-        self.gpt_service = gpt_service
         self.prefill = dict(prefill or {})
         self.task = None
         self._info = {}
-        self._probed_key = None
         self._probe_future = None
-        self._suggestion_future = None
         self._custom_dir_edited = bool(self.prefill.get("save_dir"))
         self._category_edited = False
         self._filename_edited = False
-        self._name_suggested = False
-        self._edit_revision = 0
-        self._risk = ""
-        self._auto_suggested_key = None
         self.jobs = AsyncJobs(engine, self)
         self.finished.connect(lambda: self.jobs.cancel_all())
         self.setWindowTitle("新建下载")
@@ -303,17 +284,7 @@ class AddDownloadDialog(QDialog):
         self.metadata.setObjectName("badge")
         self.metadata.setWordWrap(True)
         status_row.addWidget(self.metadata, 1)
-        self.suggest = QPushButton("✦ GPT 智能命名 && 评估", objectName="primarySubtle")
-        self.suggest.clicked.connect(self._suggest_name)
-        status_row.addWidget(self.suggest)
         layout.addLayout(status_row)
-
-        self.risk_badge = plain_label()
-        self.risk_badge.setObjectName("badge")
-        self.risk_badge.setWordWrap(True)
-        self.risk_badge.hide()
-        layout.addWidget(self.risk_badge)
-
         advanced_toggle = QToolButton()
         advanced_toggle.setObjectName("headerGhost")
         advanced_toggle.setText("高级请求选项（Referer / Cookies / User-Agent）")
@@ -392,11 +363,9 @@ class AddDownloadDialog(QDialog):
 
     def _category_changed(self):
         self._category_edited = True
-        self._edit_revision += 1
 
     def _name_edited(self):
         self._filename_edited = True
-        self._edit_revision += 1
         if not self._category_edited:
             self._set_category(_detect_category(
                 self.engine.config, self.filename.text(), self._mime_type(), self.url.text().strip(),
@@ -425,12 +394,8 @@ class AddDownloadDialog(QDialog):
 
     def _source_changed(self):
         self.jobs.cancel(self._probe_future)
-        self.jobs.cancel(self._suggestion_future)
-        self._probe_future = self._suggestion_future = None
+        self._probe_future = None
         self._info = {}
-        self._probed_key = None
-        self._risk = ""
-        self.risk_badge.hide()
         self._probe_timer.stop()
         url = self.url.text().strip()
         valid = is_http_url(url)
@@ -438,10 +403,9 @@ class AddDownloadDialog(QDialog):
             self.dash_banner.setVisible(valid and self._matches_prefill_url())
         self.start.setEnabled(valid)
         self.later.setEnabled(valid)
-        self.suggest.setEnabled(valid and self.gpt_service.is_configured())
         self.metadata.setText("正在探测链接…" if valid else "请输入 HTTP 或 HTTPS 下载链接")
         if valid:
-            if not self._filename_edited and not self._name_suggested:
+            if not self._filename_edited:
                 hint = self.prefill.get("filename") if self._matches_prefill_url() else ""
                 self.filename.setText(hint or infer_filename_from_headers_or_url(url))
             if not self._category_edited:
@@ -466,7 +430,6 @@ class AddDownloadDialog(QDialog):
         if source != self._source():
             return
         self._info = info
-        self._probed_key = source
         range_text = "支持断点续传" if info.get("supports_range") else "未确认断点续传"
         file_size = size_label(info.get("total_size", 0))
         self.metadata.setText(f"大小 {file_size}  ·  {range_text}")
@@ -477,7 +440,7 @@ class AddDownloadDialog(QDialog):
         has_dash_audio = bool(self.prefill.get("audio_url") and self._matches_prefill_url())
         has_meaningful_current = bool(current_name) and not is_generic_filename(current_name)
 
-        if probed_name and not (self._filename_edited or self._name_suggested):
+        if probed_name and not self._filename_edited:
             if not has_meaningful_current:
                 if not is_generic_filename(probed_name) or not current_name:
                     candidate = probed_name
@@ -495,57 +458,6 @@ class AddDownloadDialog(QDialog):
             self._set_category(_detect_category(
                 self.engine.config, self.filename.text(), self._mime_type(), info.get("final_url") or source[0],
             ))
-        if (self.engine.config.gpt.auto_ai_rename and not self._filename_edited
-                and not self._name_suggested
-                and self._auto_suggested_key != source and self.suggest.isEnabled()):
-            self._auto_suggested_key = source
-            self._suggest_name()
-
-    def _suggest_name(self):
-        source = self._source()
-        revision = self._edit_revision
-        info = self._info if self._probed_key == source else {}
-        self.suggest.setEnabled(False)
-        self._show_risk("正在请求 GPT 评估…")
-
-        def show(result):
-            if source != self._source():
-                return
-            if revision == self._edit_revision:
-                if result.get("filename"):
-                    self.filename.setText(sanitize_filename(result["filename"]))
-                    self._name_suggested = True
-                if not self._category_edited:
-                    category = result.get("category")
-                    if not category or not self._set_category(category):
-                        self._set_category(_detect_category(
-                            self.engine.config, self.filename.text(), self._mime_type(), source[0],
-                        ))
-            self._risk = _risk_note(result)
-            self._show_risk(self._risk or "GPT 未返回风险说明", result.get("risk_level") or "")
-            self.suggest.setEnabled(True)
-
-        def failed(error):
-            self._show_risk(f"GPT 评估失败：{error}")
-            self.suggest.setEnabled(True)
-
-        self._suggestion_future = self.jobs.submit(
-            self.gpt_service.suggest_filename_and_category(
-                source[0], page_title=self.prefill.get("page_title") or "",
-                current_filename=self.filename.text().strip(),
-                mime_type=self._mime_type(), total_size=info.get("total_size", 0),
-            ),
-            show, failed,
-        )
-
-    def _show_risk(self, text, level=""):
-        self.risk_badge.setProperty("risk", str(level).lower())
-        style = self.risk_badge.style()
-        style.unpolish(self.risk_badge)
-        style.polish(self.risk_badge)
-        self.risk_badge.setText(text)
-        self.risk_badge.show()
-
     def accept(self):
         self._submit(True)
 
@@ -565,7 +477,7 @@ class AddDownloadDialog(QDialog):
                 schedule_at=scheduled, referer=referer, cookies=cookies, user_agent=agent,
                 page_title=self.prefill.get("page_title") or "",
                 mime_type=self._mime_type(),
-                extra_headers=self.prefill.get("extra_headers"), ai_risk_note=self._risk,
+                extra_headers=self.prefill.get("extra_headers"),
                 auto_start=start, **tracks,
             )
         except TypeError as exc:
@@ -592,7 +504,6 @@ class BatchDownloadDialog(QDialog):
     def __init__(self, engine, gpt_service, parent=None):
         super().__init__(parent)
         self.engine = engine
-        self.gpt_service = gpt_service
         self.jobs = AsyncJobs(engine, self)
         self.finished.connect(lambda: self.jobs.cancel_all())
         self.setWindowTitle("批量导入链接")
@@ -600,7 +511,7 @@ class BatchDownloadDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(_dialog_header("批量导入与站点抓取", "支持通配符范围展开、GPT 文本链接筛选与整页资源解析"))
+        root.addWidget(_dialog_header("批量导入与站点抓取", "支持通配符范围展开、文本链接提取与整页资源解析"))
 
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -624,13 +535,9 @@ class BatchDownloadDialog(QDialog):
         preview = QPushButton("预览链接")
         preview.clicked.connect(self._preview)
         actions.addWidget(preview)
-        self.audit = QPushButton("✦ GPT 智能提取并安全审查", objectName="primarySubtle")
-        self.audit.setEnabled(gpt_service.is_configured())
-        self.audit.clicked.connect(self._audit)
-        actions.addWidget(self.audit)
         actions.addStretch()
-        self.audit_status = _role_label("", "fieldHint")
-        actions.addWidget(self.audit_status)
+        self.preview_status = _role_label("", "fieldHint")
+        actions.addWidget(self.preview_status)
         manual_layout.addLayout(actions)
         self._make_results(manual_layout)
         self.tabs.addTab(manual, "通配符 / 文本链接")
@@ -692,7 +599,7 @@ class BatchDownloadDialog(QDialog):
     def _source_edited(self):
         self.items[0] = []
         self.tables[0].setRowCount(0)
-        self.audit_status.clear()
+        self.preview_status.clear()
         self._preview_timer.start()
 
     def _site_edited(self):
@@ -701,10 +608,10 @@ class BatchDownloadDialog(QDialog):
         self.grab_status.clear()
 
     def _make_results(self, layout):
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(("文件名", "分类", "风险 / 说明", "链接"))
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        for column, width in enumerate((200, 98, 175)):
+        table = QTableWidget(0, 3)
+        table.setHorizontalHeaderLabels(("文件名", "分类", "链接"))
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        for column, width in enumerate((200, 98)):
             table.setColumnWidth(column, width)
         table.verticalHeader().hide()
         table.setAlternatingRowColors(True)
@@ -712,7 +619,7 @@ class BatchDownloadDialog(QDialog):
         layout.addWidget(table, 1)
         self.tables.append(table)
 
-    def _show(self, tab, items, status, summary=""):
+    def _show(self, tab, items, status):
         table = self.tables[tab]
         table.setUpdatesEnabled(False)
         table.setRowCount(0)
@@ -729,17 +636,15 @@ class BatchDownloadDialog(QDialog):
             category = item.get("category") or ""
             if category not in CATEGORY_LABELS:
                 category = detect_category(name, url=url)
-            risk = _risk_note(item)
-            self.items[tab].append(dict(url=url, filename=name, category=category, ai_risk_note=risk))
-            for column, text in enumerate((name, CATEGORY_LABELS[category], risk, url)):
+            self.items[tab].append(dict(url=url, filename=name, category=category))
+            for column, text in enumerate((name, CATEGORY_LABELS[category], url)):
                 cell = update_table_cell(table, row, column, str(text))
                 cell.setToolTip(str(text))
                 if column == 0:
                     cell.setFlags(cell.flags() | Qt.ItemIsUserCheckable)
-                    state = Qt.Unchecked if str(item.get("risk", "")).lower() == "high" else Qt.Checked
-                    cell.setCheckState(state)
+                    cell.setCheckState(Qt.Checked)
         table.setUpdatesEnabled(True)
-        status.setText(f"找到 {len(seen)} 条链接" + (f" · {summary}" if summary else ""))
+        status.setText(f"找到 {len(seen)} 条链接")
 
     def _preview(self):
         self._preview_timer.stop()
@@ -747,30 +652,9 @@ class BatchDownloadDialog(QDialog):
         try:
             lines = extract_urls_from_text(raw)
         except ValueError as exc:
-            self.audit_status.setText(f"无法展开通配符：{exc}")
+            self.preview_status.setText(f"无法展开通配符：{exc}")
             return
-        self._show(0, [{"url": url} for url in lines], self.audit_status)
-
-    def _audit(self):
-        self._preview_timer.stop()
-        raw = self.source.toPlainText().strip()
-        if not raw:
-            self.audit_status.setText("请先粘贴含下载链接的文本")
-            return
-        self.audit.setEnabled(False)
-        self.audit_status.setText("GPT 正在提取和审查链接…")
-
-        def show(result):
-            self.audit.setEnabled(True)
-            if raw == self.source.toPlainText().strip():
-                self._show(0, result.get("items", []), self.audit_status, result.get("summary", ""))
-
-        def failed(error):
-            self.audit.setEnabled(True)
-            if raw == self.source.toPlainText().strip():
-                self.audit_status.setText(f"GPT 审查失败：{error}")
-
-        self.jobs.submit(self.gpt_service.extract_and_audit_urls(raw), show, failed)
+        self._show(0, [{"url": url} for url in lines], self.preview_status)
 
     def _grab(self):
         url = self.page.text().strip()
@@ -807,7 +691,7 @@ class BatchDownloadDialog(QDialog):
     def _add_selected(self):
         tab = self.tabs.currentIndex()
         table = self.tables[tab]
-        status = (self.audit_status, self.grab_status)[tab]
+        status = (self.preview_status, self.grab_status)[tab]
         count = 0
         errors = []
         for row, options in enumerate(self.items[tab]):
@@ -842,20 +726,10 @@ class _SettingsCheckBox(QCheckBox):
 
 
 class SettingsDialog(QDialog):
-    _PROVIDERS = (
-        ("OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini"),
-        ("DeepSeek", "deepseek", "https://api.deepseek.com/v1", "deepseek-chat"),
-        ("Ollama 本地", "ollama", "http://localhost:11434/v1", ""),
-        ("自定义 OpenAI 兼容", "custom", "", ""),
-    )
-
     def __init__(self, config_manager, engine, gpt_service, parent=None):
         super().__init__(parent)
         self.config_manager = config_manager
         self.engine = engine
-        self.gpt_service = gpt_service
-        self.jobs = AsyncJobs(engine, self)
-        self.finished.connect(lambda: self.jobs.cancel_all())
         self.setWindowTitle("NovaIDM 设置")
         self.resize(940, 660)
         self.setMinimumSize(800, 560)
@@ -947,52 +821,6 @@ class SettingsDialog(QDialog):
 
         self._build_sound_tab()
 
-        page = self._page("✨", "GPT 智能模型", "连接模型服务，配置文件命名和安全评估。")
-        ai = self._form(self._card(page, "模型连接"))
-        behavior = self._form(self._card(page, "智能行为与提示词"))
-        self.gpt_enabled = _SettingsCheckBox("启用 GPT 助手与智能操作")
-        self.gpt_enabled.setChecked(cfg.gpt.enabled)
-        self.provider = QComboBox()
-        for label, key, _, _ in self._PROVIDERS:
-            self.provider.addItem(label, key)
-        self.provider.setCurrentIndex(max(0, self.provider.findData(cfg.gpt.provider)))
-        self.base_url = QLineEdit(cfg.gpt.base_url)
-        self.api_key = QLineEdit(cfg.gpt.api_key)
-        self.api_key.setEchoMode(QLineEdit.Password)
-        reveal = _SettingsCheckBox("显示")
-        reveal.toggled.connect(
-            lambda show: self.api_key.setEchoMode(QLineEdit.Normal if show else QLineEdit.Password)
-        )
-        self.model = QComboBox()
-        self.model.setEditable(True)
-        self.model.setCurrentText(cfg.gpt.model)
-        self._provider_index = self.provider.currentIndex()
-        self._provider_drafts = {}
-        self.fetch_models = QPushButton("拉取模型列表")
-        self.fetch_models.clicked.connect(self._list_models)
-        self.temperature = QDoubleSpinBox()
-        self.temperature.setRange(0, 2)
-        self.temperature.setSingleStep(0.1)
-        self.temperature.setValue(cfg.gpt.temperature)
-        self.auto_rename = _SettingsCheckBox("探测链接后自动建议文件名")
-        self.auto_rename.setChecked(cfg.gpt.auto_ai_rename)
-        self.system_prompt = QPlainTextEdit(cfg.gpt.system_prompt)
-        self.system_prompt.setMaximumHeight(90)
-        self.test = QPushButton("测试连接")
-        self.test.clicked.connect(self._test_connection)
-        self.gpt_status = _role_label("", "fieldHint")
-        self.gpt_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.provider.activated.connect(self._preset_changed)
-        ai.addRow(self.gpt_enabled)
-        ai.addRow("预设提供商", self.provider)
-        ai.addRow("Base URL", self.base_url)
-        ai.addRow("API Key", self._row(self.api_key, reveal))
-        ai.addRow("Model", self._row(self.model, self.fetch_models))
-        ai.addRow(self._row(self.gpt_status, self.test))
-        behavior.addRow("Temperature", self.temperature)
-        behavior.addRow("System Prompt", self.system_prompt)
-        behavior.addRow(self.auto_rename)
-
         page = self._page("🧩", "浏览器扩展", "把 Chrome 或 Edge 的下载请求发送到 NovaIDM。")
         integration = self._form(self._card(page, "本地连接"))
         port = _spin(1, 65535, cfg.bridge_port)
@@ -1019,7 +847,7 @@ class SettingsDialog(QDialog):
         footer_row = QHBoxLayout(footer)
         footer_row.setContentsMargins(24, 12, 24, 12)
         footer_row.setSpacing(10)
-        footer_row.addWidget(_role_label("提示：保存后分类目录、限速、主题与 GPT 配置将立即生效", "fieldHint"), 1)
+        footer_row.addWidget(_role_label("提示：保存后分类目录、限速与主题将立即生效", "fieldHint"), 1)
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
         save = QPushButton("保存设置", objectName="primaryPill")
@@ -1347,90 +1175,10 @@ class SettingsDialog(QDialog):
         self.ffmpeg_detection.setText(wrapped or "未检测到 FFmpeg")
         self.ffmpeg_detection.setToolTip(found or "")
 
-    def _preset_changed(self, index):
-        if self._provider_index == index:
-            return
-        self._provider_drafts[self._provider_index] = (
-            self.base_url.text(), self.api_key.text(), self.model.currentText()
-        )
-        self._provider_index = index
-        _, _, base, model = self._PROVIDERS[index]
-        base, key, model = self._provider_drafts.get(index, (base, "", model))
-        self.base_url.setText(base)
-        self.api_key.setText(key)
-        self.model.clear()
-        self.model.setEditText(model)
-        self.gpt_status.clear()
-
-    def _draft_gpt(self):
-        config = deepcopy(self.config_manager.config.gpt)
-        config.enabled = self.gpt_enabled.isChecked()
-        config.provider = self.provider.currentData()
-        config.base_url = self.base_url.text().strip()
-        config.api_key = self.api_key.text().strip()
-        config.model = self.model.currentText().strip()
-        config.temperature = self.temperature.value()
-        config.auto_ai_rename = self.auto_rename.isChecked()
-        config.system_prompt = self.system_prompt.toPlainText()
-        return config
-
-    def _draft_service(self):
-        config = deepcopy(self.config_manager.config)
-        config.gpt = self._draft_gpt()
-        config.gpt.enabled = True
-        return type(self.gpt_service)(SimpleNamespace(config=config), self.engine)
-
-    def _request(self, operation, success):
-        self.fetch_models.setEnabled(False)
-        self.test.setEnabled(False)
-        self.gpt_status.setText("正在连接…")
-        draft = self._draft_gpt()
-
-        def ready(result):
-            self.fetch_models.setEnabled(True)
-            self.test.setEnabled(True)
-            if draft == self._draft_gpt():
-                success(result)
-            else:
-                self.gpt_status.setText("配置已修改，请重新请求")
-
-        def failed(error):
-            self.fetch_models.setEnabled(True)
-            self.test.setEnabled(True)
-            self.gpt_status.setText(f"连接失败：{error}")
-
-        self.jobs.submit(operation, ready, failed)
-
-    def _test_connection(self):
-        def show(result):
-            state = "连接成功" if result.get("ok") else "连接失败"
-            fields = [state, result.get("model"), result.get("message")]
-            if result.get("latency_ms") is not None:
-                fields.append(f"{result['latency_ms']} ms")
-            self.gpt_status.setText(" · ".join(str(field) for field in fields if field))
-
-        self._request(self._draft_service().test_connection(), show)
-
-    def _list_models(self):
-        def show(models):
-            previous = self.model.currentText()
-            with QSignalBlocker(self.model):
-                self.model.clear()
-                self.model.addItems(models)
-                if previous:
-                    self.model.setEditText(previous)
-            self.gpt_status.setText(f"找到 {len(models)} 个模型")
-
-        self._request(self._draft_service().list_models(), show)
-
     def accept(self):
         directory = self.directory.text().strip()
         if not directory:
             _warning(self, "请输入默认保存目录。")
-            return
-        base = self.base_url.text().strip()
-        if base and not is_http_url(base):
-            _warning(self, "请输入有效的 GPT Base URL。")
             return
         old = self.config_manager.config
         config = deepcopy(old)
@@ -1461,7 +1209,6 @@ class SettingsDialog(QDialog):
             line.strip().lower() for line in self.excluded_domains.toPlainText().splitlines() if line.strip()
         ))
         config.theme = self.theme.currentData()
-        config.gpt = self._draft_gpt()
         try:
             self.config_manager.save(config)
         except OSError as exc:

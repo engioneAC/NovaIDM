@@ -60,10 +60,6 @@ LIGHT_PALETTE = dict(
     chart_line="#0075de",
     chart_fill_top=(0, 117, 222, 46),
     chart_fill_bottom=(0, 117, 222, 4),
-    # AI accent (decorative purple sticker)
-    ai_bg="#f6f1fe",
-    ai_border="#e5d5fb",
-    ai_text="#391c57",
 )
 
 DARK_PALETTE = dict(
@@ -114,10 +110,6 @@ DARK_PALETTE = dict(
     chart_line="#2383e2",
     chart_fill_top=(35, 131, 226, 75),
     chart_fill_bottom=(35, 131, 226, 6),
-    # AI accent
-    ai_bg="#2a2236",
-    ai_border="#45335e",
-    ai_text="#d6b6f6",
 )
 
 # Decorative-only Notion sticker palette for category dots & pills
@@ -228,16 +220,6 @@ QFrame#canvasPanel {{
 }}
 
 QFrame#topHeaderBar {{
-    background: {canvas};
-    border-bottom: 1px solid {hairline};
-}}
-
-QFrame#aiPanel {{
-    background: {canvas};
-    border-left: 1px solid {hairline};
-}}
-
-QFrame#aiHeader {{
     background: {canvas};
     border-bottom: 1px solid {hairline};
 }}
@@ -388,33 +370,6 @@ QLabel#badge[state="offline"], QToolButton#badge[state="offline"] {{
 
 QToolButton#badge[state="offline"]:hover, QToolButton#badge[state="offline"]:focus {{
     border-color: {risk_border};
-}}
-
-QLabel#badge[state="ai"] {{
-    background: {ai_bg};
-    color: {ai_text};
-    border-color: {ai_border};
-}}
-
-QLabel#badge[risk="high"] {{
-    background: {risk_bg};
-    color: {risk_text};
-    border-color: {risk_border};
-    border-radius: 6px;
-}}
-
-QLabel#badge[risk="caution"] {{
-    background: {caution_bg};
-    color: {caution_text};
-    border-color: {caution_border};
-    border-radius: 6px;
-}}
-
-QLabel#badge[risk="safe"], QLabel#badge[risk="low"] {{
-    background: {success_bg};
-    color: {success_text};
-    border-color: transparent;
-    border-radius: 6px;
 }}
 
 /* ── Inputs (DESIGN.md: tight 4px radius, 1px border, clean white surface) ── */
@@ -770,7 +725,7 @@ QPushButton#primarySubtle:hover {{
 }}
 
 /* Ghost / quiet header & sidebar controls */
-QToolButton#headerGhost, QPushButton#headerGhost, QToolButton#aiToggle {{
+QToolButton#headerGhost, QPushButton#headerGhost {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -781,12 +736,12 @@ QToolButton#headerGhost, QPushButton#headerGhost, QToolButton#aiToggle {{
     font-weight: 500;
 }}
 
-QToolButton#headerGhost:hover, QPushButton#headerGhost:hover, QToolButton#aiToggle:hover {{
+QToolButton#headerGhost:hover, QPushButton#headerGhost:hover {{
     background: {surface_hover};
     color: {ink};
 }}
 
-QToolButton#headerGhost:pressed, QPushButton#headerGhost:pressed, QToolButton#aiToggle:pressed {{
+QToolButton#headerGhost:pressed, QPushButton#headerGhost:pressed {{
     background: {surface_active};
 }}
 
@@ -796,14 +751,7 @@ QToolButton#headerGhost:checked {{
     font-weight: 600;
 }}
 
-QToolButton#aiToggle:checked {{
-    background: {ai_bg};
-    color: {ai_text};
-    border-color: {ai_border};
-    font-weight: 600;
-}}
-
-QToolButton#headerGhost:disabled, QPushButton#headerGhost:disabled, QToolButton#aiToggle:disabled {{
+QToolButton#headerGhost:disabled, QPushButton#headerGhost:disabled {{
     color: {ink_faint};
     background: transparent;
     border-color: transparent;
@@ -867,25 +815,6 @@ QPushButton#filterChip:checked {{
     color: {primary_text};
     border-color: {primary_border};
     font-weight: 600;
-}}
-
-/* AI Prompt chips */
-QPushButton#promptChip {{
-    background: {canvas_soft};
-    color: {ink_secondary};
-    border: 1px solid {hairline};
-    border-radius: 8px;
-    min-height: 28px;
-    padding: 4px 9px;
-    font-size: 12px;
-    font-weight: 500;
-    text-align: left;
-}}
-
-QPushButton#promptChip:hover {{
-    background: {surface_hover};
-    border-color: {input_border};
-    color: {ink};
 }}
 
 QPushButton#danger:enabled {{

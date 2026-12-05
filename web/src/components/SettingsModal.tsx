@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Bell,
   Copy,
@@ -11,7 +11,6 @@ import {
   RefreshCw,
   Shield,
   Sliders,
-  Sparkles,
   Trash2,
   type LucideIcon,
 } from "lucide-react";
@@ -37,7 +36,7 @@ interface SettingsModalProps {
   onNotify: (msg: string) => void;
 }
 
-type SectionKey = "general" | "categories" | "intercept" | "network" | "sound" | "gpt" | "extension";
+type SectionKey = "general" | "categories" | "intercept" | "network" | "sound" | "extension";
 
 const SECTIONS: Array<{
   key: SectionKey;
@@ -49,15 +48,7 @@ const SECTIONS: Array<{
   { key: "intercept", label: "文件类型拦截", icon: Shield },
   { key: "network", label: "网络与代理", icon: Globe },
   { key: "sound", label: "声音与通知", icon: Bell },
-  { key: "gpt", label: "GPT 智能模型", icon: Sparkles },
   { key: "extension", label: "浏览器扩展", icon: Puzzle },
-];
-
-const GPT_PRESETS = [
-  { key: "openai", label: "OpenAI", base: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { key: "deepseek", label: "DeepSeek", base: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { key: "ollama", label: "Ollama 本地", base: "http://localhost:11434/v1", model: "qwen2.5" },
-  { key: "custom", label: "自定义 OpenAI 兼容", base: "", model: "" },
 ];
 
 export function SettingsModal({
@@ -75,10 +66,6 @@ export function SettingsModal({
   const [newCatName, setNewCatName] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const [gptBusy, setGptBusy] = useState(false);
-  const [gptStatus, setGptStatus] = useState("");
-  const [models, setModels] = useState<string[]>([]);
-  const [showKey, setShowKey] = useState(false);
 
   useEffect(() => {
     if (!open || !config) return;
@@ -87,7 +74,6 @@ export function SettingsModal({
     setSelectedCatKey("General");
     setExtText((clone.intercept_extensions || []).join(" "));
     setDomainsText((clone.excluded_domains || []).join("\n"));
-    setGptStatus("");
     setNewCatName("");
   }, [open, config]);
 
@@ -95,10 +81,6 @@ export function SettingsModal({
 
   const update = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
     setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
-  };
-
-  const updateGpt = <K extends keyof AppConfig["gpt"]>(key: K, value: AppConfig["gpt"][K]) => {
-    setDraft((prev) => (prev ? { ...prev, gpt: { ...prev.gpt, [key]: value } } : prev));
   };
 
   const pickDirectory = async (current: string, onPicked: (path: string) => void) => {
@@ -155,37 +137,6 @@ export function SettingsModal({
       prev ? { ...prev, categories: prev.categories.filter((c) => c.key !== key) } : prev
     );
     setSelectedCatKey("General");
-  };
-
-  const handleTestGpt = async () => {
-    setGptBusy(true);
-    setGptStatus("正在测试连接…");
-    try {
-      const res = await api.aiTest({ ...draft.gpt, enabled: true });
-      setGptStatus(
-        `${res.ok ? "连接成功" : "连接失败"} · ${res.model || draft.gpt.model}${
-          res.latency_ms !== undefined ? ` · ${res.latency_ms}ms` : ""
-        }${res.message ? ` · ${res.message}` : ""}`
-      );
-    } catch (err) {
-      setGptStatus(`测试失败：${(err as Error).message}`);
-    } finally {
-      setGptBusy(false);
-    }
-  };
-
-  const handleFetchModels = async () => {
-    setGptBusy(true);
-    setGptStatus("正在拉取模型列表…");
-    try {
-      const res = await api.aiModels({ ...draft.gpt, enabled: true });
-      setModels(res.models || []);
-      setGptStatus(`共找到 ${(res.models || []).length} 个可用模型`);
-    } catch (err) {
-      setGptStatus(`拉取失败：${(err as Error).message}`);
-    } finally {
-      setGptBusy(false);
-    }
   };
 
   const handleSave = async () => {
@@ -628,124 +579,6 @@ export function SettingsModal({
                 </div>
               )}
 
-              {section === "gpt" && (
-                <div className="space-y-3.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[15px] font-semibold">GPT 智能模型配置</h3>
-                    <Switch
-                      checked={draft.gpt.enabled}
-                      onCheckedChange={(v) => updateGpt("enabled", v)}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-muted-foreground">服务提供商</label>
-                      <select
-                        value={draft.gpt.provider}
-                        onChange={(e) => {
-                          const key = e.target.value;
-                          const preset = GPT_PRESETS.find((p) => p.key === key);
-                          updateGpt("provider", key);
-                          if (preset && preset.base) updateGpt("base_url", preset.base);
-                          if (preset && preset.model) updateGpt("model", preset.model);
-                        }}
-                        className="flex h-8 w-full rounded-lg border border-black/[0.09] bg-white/80 px-2.5 text-[12.5px] dark:border-white/[0.1] dark:bg-zinc-900/70"
-                      >
-                        {GPT_PRESETS.map((p) => (
-                          <option key={p.key} value={p.key}>
-                            {p.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-muted-foreground">Temperature</label>
-                      <Input
-                        type="number"
-                        step="0.1"
-                        min={0}
-                        max={2}
-                        value={draft.gpt.temperature}
-                        onChange={(e) => updateGpt("temperature", Number(e.target.value) || 0.3)}
-                        className="tabular-nums"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">Base URL</label>
-                    <Input
-                      value={draft.gpt.base_url}
-                      onChange={(e) => updateGpt("base_url", e.target.value)}
-                      placeholder="https://api.openai.com/v1"
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <label className="text-muted-foreground">API Key</label>
-                      <button
-                        type="button"
-                        onClick={() => setShowKey((v) => !v)}
-                        className="text-[11px] text-muted-foreground hover:text-foreground"
-                      >
-                        {showKey ? "隐藏" : "显示"}
-                      </button>
-                    </div>
-                    <Input
-                      type={showKey ? "text" : "password"}
-                      value={draft.gpt.api_key}
-                      onChange={(e) => updateGpt("api_key", e.target.value)}
-                      placeholder="sk-..."
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">Model</label>
-                    <div className="flex gap-1.5">
-                      <Input
-                        list="novaidm-gpt-models"
-                        value={draft.gpt.model}
-                        onChange={(e) => updateGpt("model", e.target.value)}
-                      />
-                      <datalist id="novaidm-gpt-models">
-                        {models.map((m) => (
-                          <option key={m} value={m} />
-                        ))}
-                      </datalist>
-                      <Button variant="secondary" disabled={gptBusy} onClick={handleFetchModels}>
-                        拉取列表
-                      </Button>
-                      <Button variant="secondary" disabled={gptBusy} onClick={handleTestGpt}>
-                        {gptBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                        测试连接
-                      </Button>
-                    </div>
-                    {gptStatus && (
-                      <div className="pt-0.5 text-[11.5px] text-muted-foreground">{gptStatus}</div>
-                    )}
-                  </div>
-
-                  <label className="flex cursor-pointer items-center justify-between">
-                    <span>探测链接后自动使用 AI 命名</span>
-                    <Switch
-                      checked={draft.gpt.auto_ai_rename}
-                      onCheckedChange={(v) => updateGpt("auto_ai_rename", v)}
-                    />
-                  </label>
-
-                  <div className="space-y-1">
-                    <label className="text-muted-foreground">System Prompt</label>
-                    <Textarea
-                      rows={3}
-                      value={draft.gpt.system_prompt}
-                      onChange={(e) => updateGpt("system_prompt", e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-
               {section === "extension" && (
                 <div className="space-y-4">
                   <h3 className="text-[15px] font-semibold">浏览器桥接服务</h3>
@@ -781,7 +614,7 @@ export function SettingsModal({
 
             <div className="flex items-center justify-between border-t border-black/[0.06] bg-black/[0.02] px-6 py-3 dark:border-white/[0.07] dark:bg-white/[0.025]">
               <span className="text-[11.5px] text-muted-foreground">
-                保存后目录、限速、主题与 GPT 配置立即生效
+                保存后目录、限速与主题立即生效
               </span>
               <div className="flex gap-2">
                 <Button variant="ghost" onClick={() => onOpenChange(false)}>
