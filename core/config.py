@@ -86,7 +86,7 @@ class AppConfig:
     minimize_to_tray: bool = True
     show_notifications: bool = True
     auto_categorize_folders: bool = True
-    theme: str = "dark"  # dark | light
+    theme: str = "light"  # light | dark (Notion daylight default)
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 17890
     bridge_token: str = field(default_factory=lambda: secrets.token_hex(16))

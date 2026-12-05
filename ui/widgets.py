@@ -1,4 +1,4 @@
-"""Transfer visualizations and shared Qt helpers."""
+"""Transfer visualizations and shared Qt helpers styled with Notion's design language."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from PyQt5.QtCore import QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -18,6 +18,8 @@ if __package__ == "ui":
     from core.categories import format_bytes, format_eta, format_speed
 else:
     from ..core.categories import format_bytes, format_eta, format_speed
+
+from .theme import active_palette, get_status_sticker, is_dark_theme
 
 
 STATUS_LABELS = {
@@ -120,13 +122,13 @@ class AsyncJobs(QObject):
 
 
 class SegmentProgressWidget(QWidget):
-    """Draw byte ranges in place, with each segment's downloaded prefix filled."""
+    """Draw byte ranges in place with Notion blue & decorative sticker segment accents."""
 
-    _COLORS = ("#5366d6", "#108293", "#8559c1", "#4274b1", "#278269", "#a05287")
+    _COLORS = ("#0075de", "#2a9d99", "#62aef0", "#1aae39", "#dd5b00", "#9a6dd7")
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(24)
+        self.setMinimumHeight(28)
         self.setAccessibleName("分片进度")
         self.set_progress()
 
@@ -150,12 +152,16 @@ class SegmentProgressWidget(QWidget):
             self.set_progress(task.total_size, task.downloaded_size, task.segments, task.progress)
 
     def paintEvent(self, event):
+        dark = is_dark_theme()
+        pal = active_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        bar = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        bar = QRectF(self.rect()).adjusted(0.5, 2.5, -0.5, -2.5)
         outline = QPainterPath()
         outline.addRoundedRect(bar, 6, 6)
-        painter.fillPath(outline, QColor("#25334b"))
+        painter.fillPath(outline, QColor(pal["track"]))
+
+        painter.save()
         painter.setClipPath(outline)
         if self._total and self._segments:
             for segment in self._segments:
@@ -173,31 +179,54 @@ class SegmentProgressWidget(QWidget):
                 x = bar.left() + bar.width() * start / self._total
                 width = bar.width() * (end - start) / self._total
                 color = QColor(self._COLORS[index % len(self._COLORS)])
-                color.setAlpha(75)
+                color.setAlpha(38 if not dark else 52)
                 painter.fillRect(QRectF(x, bar.top(), width, bar.height()), color)
-                color.setAlpha(255)
+                color.setAlpha(235)
                 filled = bar.width() * min(max(0, count), end - start) / self._total
                 painter.fillRect(QRectF(x, bar.top(), filled, bar.height()), color)
                 if start:
-                    painter.setPen(QPen(QColor(229, 235, 255, 110), 1))
+                    sep = QColor("#ffffff" if not dark else "#191919")
+                    sep.setAlpha(155)
+                    painter.setPen(QPen(sep, 1))
                     painter.drawLine(QPointF(x, bar.top()), QPointF(x, bar.bottom()))
         else:
             filled = bar.width() * self._progress / 100
-            painter.fillRect(QRectF(bar.left(), bar.top(), filled, bar.height()), QColor("#5366d6"))
-        caption = f"{self._progress:.1f}%" if self._total or self._progress else "大小未知"
-        painter.setPen(QColor("#172033"))
-        painter.drawText(bar.translated(0, 1), Qt.AlignCenter, caption)
-        painter.setPen(QColor("#ffffff"))
-        painter.drawText(bar, Qt.AlignCenter, caption)
+            fill_color = QColor(pal["success"] if self._progress >= 100 else pal["primary"])
+            painter.fillRect(QRectF(bar.left(), bar.top(), filled, bar.height()), fill_color)
+        painter.restore()
+
+        painter.setPen(QPen(QColor(pal["hairline"]), 1))
+        painter.drawPath(outline)
+
+        caption = f"{self._progress:.1f}%" if self._total or self._progress else "等待任务"
+        font = painter.font()
+        font.setPointSizeF(8.5)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        text_w = painter.fontMetrics().horizontalAdvance(caption) + 14
+        pill_h = min(bar.height() - 4, 18)
+        pill_rect = QRectF(
+            bar.center().x() - text_w / 2,
+            bar.center().y() - pill_h / 2,
+            text_w,
+            pill_h,
+        )
+        pill_bg = QColor("#ffffff" if not dark else "#202020")
+        pill_bg.setAlpha(224)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(pill_bg)
+        painter.drawRoundedRect(pill_rect, pill_h / 2, pill_h / 2)
+        painter.setPen(QColor(pal["ink"]))
+        painter.drawText(pill_rect, Qt.AlignCenter, caption)
 
 
 class SpeedChartWidget(QWidget):
-    """Compact rolling transfer rate chart."""
+    """Compact rolling transfer rate chart in Notion's calm daylight/dark style."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._samples = deque(maxlen=60)
-        self.setMinimumHeight(76)
+        self.setMinimumHeight(82)
         self.setAccessibleName("下载速度图")
 
     def add_sample(self, speed):
@@ -210,25 +239,46 @@ class SpeedChartWidget(QWidget):
         self.update()
 
     def paintEvent(self, event):
+        dark = is_dark_theme()
+        pal = active_palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        chart = QRectF(self.rect()).adjusted(7, 26, -7, -6)
+        chart = QRectF(self.rect()).adjusted(6, 26, -6, -6)
         peak = max(self._samples, default=0)
         current = self._samples[-1] if self._samples else 0
-        painter.setPen(self.palette().windowText().color())
-        painter.drawText(7, 17, f"当前 {format_speed(current)}    峰值 {format_speed(peak)}")
-        grid = QColor("#8193b0")
-        grid.setAlpha(80)
-        painter.setPen(QPen(grid, 1, Qt.DotLine))
+
+        # Clean header metrics
+        header_rect = QRectF(6, 2, self.width() - 12, 20)
+        font = painter.font()
+        font.setPointSizeF(8.5)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(pal["ink"]))
+        painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, f"实时速度  {format_speed(current)}")
+
+        font.setWeight(QFont.Normal)
+        painter.setFont(font)
+        painter.setPen(QColor(pal["ink_muted"]))
+        painter.drawText(header_rect, Qt.AlignRight | Qt.AlignVCenter, f"峰值 {format_speed(peak)}")
+
+        # Subtle hairline grid
+        grid_color = QColor(pal["chart_grid"])
+        painter.setPen(QPen(grid_color, 1, Qt.DotLine))
         for index in range(4):
             y = chart.top() + chart.height() * index / 3
             painter.drawLine(QPointF(chart.left(), y), QPointF(chart.right(), y))
+
         if not self._samples:
+            painter.setPen(QColor(pal["ink_faint"]))
+            painter.drawText(chart, Qt.AlignCenter, "暂无实时传输采样")
             return
-        scale = max(peak, 1) * 1.08
+
+        scale = max(peak, 1) * 1.12
         points = [
-            QPointF(chart.left() + chart.width() * (60 - len(self._samples) + index) / 59,
-                    chart.bottom() - chart.height() * rate / scale)
+            QPointF(
+                chart.left() + chart.width() * (60 - len(self._samples) + index) / 59,
+                chart.bottom() - chart.height() * rate / scale,
+            )
             for index, rate in enumerate(self._samples)
         ]
         line = QPainterPath(points[0])
@@ -238,55 +288,127 @@ class SpeedChartWidget(QWidget):
         area.lineTo(points[-1].x(), chart.bottom())
         area.lineTo(points[0].x(), chart.bottom())
         area.closeSubpath()
+
         gradient = QLinearGradient(chart.topLeft(), chart.bottomLeft())
-        gradient.setColorAt(0, QColor(104, 119, 241, 155))
-        gradient.setColorAt(1, QColor(104, 119, 241, 8))
+        gradient.setColorAt(0, QColor(*pal["chart_fill_top"]))
+        gradient.setColorAt(1, QColor(*pal["chart_fill_bottom"]))
         painter.fillPath(area, gradient)
-        painter.setPen(QPen(QColor("#7383ee"), 2))
+        painter.setPen(QPen(QColor(pal["chart_line"]), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPath(line)
-        painter.drawEllipse(points[-1], 2, 2)
+
+        # Crisp endpoint indicator
+        painter.setPen(Qt.NoPen)
+        halo = QColor(pal["chart_line"])
+        halo.setAlpha(45)
+        painter.setBrush(halo)
+        painter.drawEllipse(points[-1], 5, 5)
+        painter.setBrush(QColor(pal["chart_line"]))
+        painter.drawEllipse(points[-1], 2.5, 2.5)
 
 
 class DownloadProgressDialog(QDialog):
-    """Live transfer details for one engine task."""
+    """Live transfer details modal styled in Notion's clean card & property layout."""
 
     def __init__(self, engine, task_id: str, parent=None):
         super().__init__(parent)
         self.engine = engine
         self.task_id = task_id
-        self.resize(690, 560)
+        self.resize(740, 660)
         self.setWindowTitle("下载详情")
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        layout.addLayout(form)
-        self.fields = {}
-        for key, label in (
-            ("url", "链接"), ("status", "状态"), ("size", "文件大小"),
-            ("downloaded", "已下载"), ("speed", "传输速度"), ("eta", "剩余时间"),
-            ("range", "断点续传"),
-        ):
-            value = plain_label()
-            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            if key in ("url", "status"):
-                value.setWordWrap(True)
-            form.addRow(label, value)
-            self.fields[key] = value
-        self.fields["range"].setObjectName("badge")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
+        # Header
+        header = QFrame(objectName="dialogHeader")
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(24, 18, 24, 14)
+        header_layout.setSpacing(6)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        self.title_label = plain_label("下载详情")
+        self.title_label.setObjectName("pageTitle")
+        self.title_label.setWordWrap(True)
+        title_row.addWidget(self.title_label, 1)
+        self.status_pill = plain_label()
+        self.status_pill.setObjectName("badge")
+        title_row.addWidget(self.status_pill, 0, Qt.AlignTop)
+        header_layout.addLayout(title_row)
+        self.fields = {}
+        url_label = plain_label()
+        url_label.setObjectName("pageSubtitle")
+        url_label.setWordWrap(True)
+        url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        header_layout.addWidget(url_label)
+        self.fields["url"] = url_label
+        root.addWidget(header)
+
+        # Content body
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(24, 16, 24, 16)
+        body_layout.setSpacing(14)
+
+        # Properties card (2-column Notion property grid)
+        prop_card = QFrame(objectName="settingsCard")
+        prop_grid = QGridLayout(prop_card)
+        prop_grid.setContentsMargins(16, 14, 16, 14)
+        prop_grid.setHorizontalSpacing(18)
+        prop_grid.setVerticalSpacing(8)
+        for index, (key, caption) in enumerate((
+            ("status", "状态"), ("size", "文件大小"),
+            ("downloaded", "已下载"), ("speed", "传输速度"),
+            ("eta", "剩余时间"), ("range", "断点续传"),
+        )):
+            row_i, col_i = divmod(index, 2)
+            lbl = plain_label(caption)
+            lbl.setObjectName("fieldHint")
+            val = plain_label()
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            if key == "status":
+                val.setWordWrap(True)
+            prop_grid.addWidget(lbl, row_i, col_i * 2)
+            prop_grid.addWidget(val, row_i, col_i * 2 + 1, Qt.AlignLeft if key == "range" else Qt.Alignment())
+            self.fields[key] = val
+        prop_grid.setColumnStretch(1, 1)
+        prop_grid.setColumnStretch(3, 1)
+        self.fields["range"].setObjectName("badge")
+        body_layout.addWidget(prop_card)
+
+        # Segment progress + table card
+        seg_card = QFrame(objectName="settingsCard")
+        seg_layout = QVBoxLayout(seg_card)
+        seg_layout.setContentsMargins(16, 14, 16, 14)
+        seg_layout.setSpacing(10)
+        seg_heading = plain_label("多线程分片进度")
+        seg_heading.setObjectName("cardTitle")
+        seg_layout.addWidget(seg_heading)
         self.progress = SegmentProgressWidget()
-        layout.addWidget(self.progress)
+        seg_layout.addWidget(self.progress)
         self.segments = QTableWidget(0, 4)
         self.segments.setHorizontalHeaderLabels(("分片", "字节范围 / 序号", "已下载", "状态"))
         self.segments.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.segments.verticalHeader().hide()
+        self.segments.verticalHeader().setDefaultSectionSize(30)
         self.segments.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.segments.setAlternatingRowColors(True)
-        layout.addWidget(self.segments, 1)
-        self.chart = SpeedChartWidget()
-        layout.addWidget(self.chart)
+        self.segments.setShowGrid(False)
+        seg_layout.addWidget(self.segments, 1)
+        body_layout.addWidget(seg_card, 1)
 
-        controls = QHBoxLayout()
-        layout.addLayout(controls)
+        # Speed chart card
+        chart_card = QFrame(objectName="settingsCard")
+        chart_layout = QVBoxLayout(chart_card)
+        chart_layout.setContentsMargins(16, 12, 16, 12)
+        self.chart = SpeedChartWidget()
+        chart_layout.addWidget(self.chart)
+        body_layout.addWidget(chart_card)
+        root.addWidget(body, 1)
+
+        # Warm paper footer
+        footer = QFrame(objectName="dialogFooter")
+        controls = QHBoxLayout(footer)
+        controls.setContentsMargins(24, 12, 24, 12)
+        controls.setSpacing(10)
         self.limit_enabled = QCheckBox("任务限速")
         self.limit = QSpinBox()
         self.limit.setRange(1, 1_000_000)
@@ -301,14 +423,15 @@ class DownloadProgressDialog(QDialog):
         controls.addWidget(self.limit_enabled)
         controls.addWidget(self.limit)
         controls.addStretch()
-        self.toggle = QPushButton("暂停")
+        self.toggle = QPushButton("暂停", objectName="primary")
         self.toggle.clicked.connect(self._toggle)
-        self.cancel_task = QPushButton("取消下载")
+        self.cancel_task = QPushButton("取消下载", objectName="danger")
         self.cancel_task.clicked.connect(self._cancel)
         close = QPushButton("关闭")
         close.clicked.connect(self.close)
-        for button in (self.toggle, self.cancel_task, close):
+        for button in (self.cancel_task, close, self.toggle):
             controls.addWidget(button)
+        root.addWidget(footer)
 
         self._timer = QTimer(self)
         self._timer.setInterval(600)
@@ -323,7 +446,15 @@ class DownloadProgressDialog(QDialog):
             self.close()
             return
         self.setWindowTitle(f"{task.filename} · 下载详情")
-        detail = STATUS_LABELS.get(task.status, task.status)
+        self.title_label.setText(task.filename)
+        status_label = STATUS_LABELS.get(task.status, task.status)
+        self.status_pill.setText(status_label)
+        dark = is_dark_theme()
+        _, bg, fg = get_status_sticker(task.status, dark)
+        self.status_pill.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 0; border-radius: 10px; padding: 3px 10px; font-weight: 600;"
+        )
+        detail = status_label
         if task.error_message:
             detail += f" · {task.error_message}"
         values = {
@@ -376,4 +507,3 @@ class DownloadProgressDialog(QDialog):
         if confirm_download_removal(self, False):
             self.engine.delete_task(self.task_id)
             self.close()
-

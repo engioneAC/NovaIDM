@@ -6,11 +6,13 @@ import asyncio
 import hashlib
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -497,6 +499,56 @@ def test_segmented_download_pause_resume_and_bridge() -> None:
         servers.stop()
 
 
+def test_bridge_startup_and_system_routes() -> None:
+    from core.gpt_client import GPTService
+    from server.bridge import LocalBridgeServer
+
+    with tempfile.TemporaryDirectory(prefix="novaidm_bridge_") as tmp:
+        tmp_path = Path(tmp)
+        cfg_mgr = ConfigManager(tmp_path / "config.json")
+        engine = DownloadEngine(cfg_mgr, TaskDatabase(tmp_path / "novaidm.db"))
+        shutdown_requested = threading.Event()
+        show_requested = threading.Event()
+        bridge = LocalBridgeServer(
+            cfg_mgr, engine, GPTService(cfg_mgr, engine),
+            on_shutdown_request=shutdown_requested.set,
+            on_show_request=show_requested.set,
+        )
+        try:
+            with socket.socket() as occupied:
+                if os.name == "nt":
+                    occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                cfg_mgr.config.bridge_port = occupied.getsockname()[1]
+                bridge.start()
+                assert wait_until(lambda: bool(bridge.last_error) and not bridge.is_starting)
+                assert str(cfg_mgr.config.bridge_port) in bridge.last_error
+                assert not bridge.is_running
+            bridge.stop()
+            with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):
+                bridge.start()
+                assert wait_until(lambda: bridge.is_running, timeout=5), bridge.last_error
+            assert bridge.last_error == ""
+
+            base = f"http://127.0.0.1:{cfg_mgr.config.bridge_port}"
+            token = {"X-NovaIDM-Token": cfg_mgr.config.bridge_token}
+            with httpx.Client(base_url=base, trust_env=False) as client:
+                ping = client.get("/api/ping")
+                assert ping.status_code == 200 and ping.json()["pid"] == os.getpid()
+                for action, requested in (("shutdown", shutdown_requested), ("show", show_requested)):
+                    path = f"/api/system/{action}"
+                    assert client.post(path).status_code == 401
+                    assert client.post(path, headers={"X-NovaIDM-Token": "wrong"}).status_code == 401
+                    assert not requested.is_set()
+                    assert client.post(path, headers=token).status_code == 200
+                    assert requested.wait(2)
+        finally:
+            bridge.stop()
+            engine.shutdown()
+    print("[PASS] Bridge startup with no console, port conflict recovery, PID and system routes")
+
+
 def test_ui_smoke_offscreen() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PyQt5.QtWidgets import QApplication
@@ -804,7 +856,8 @@ def test_dash_dual_track_ffmpeg_mux_via_bridge() -> None:
                 probe = subprocess.run(
                     [ffmpeg, "-hide_banner", "-i", str(task.file_path)],
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 stderr_text = probe.stderr
                 assert "Video:" in stderr_text and "Audio:" in stderr_text, (
@@ -831,5 +884,6 @@ if __name__ == "__main__":
     test_extensionless_media_magic_bytes_and_custom_categories()
     test_dash_dual_track_ffmpeg_mux_via_bridge()
     test_segmented_download_pause_resume_and_bridge()
+    test_bridge_startup_and_system_routes()
     test_ui_smoke_offscreen()
     print("\nALL NOVAIDM END-TO-END TESTS PASSED!")

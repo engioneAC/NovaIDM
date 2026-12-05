@@ -1,4 +1,4 @@
-"""Native NovaIDM download manager window."""
+"""Notion-inspired native NovaIDM download manager window."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from PyQt5.QtCore import QObject, QPointF, QRectF, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
+from PyQt5.QtCore import QObject, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QAction, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
+    QAction, QApplication, QButtonGroup, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
     QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
-    QStyle, QStyledItemDelegate, QStyleOptionProgressBar, QSystemTrayIcon, QTableWidget,
-    QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QStackedWidget, QStyle, QStyledItemDelegate, QSystemTrayIcon, QTableWidget,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 if __package__ == "ui":
@@ -30,16 +30,25 @@ from .dialogs import (
     AddDownloadDialog, BatchDownloadDialog, ExtensionGuideDialog, ScheduleDialog,
     SettingsDialog, category_labels, play_completion_sound,
 )
-from .theme import get_stylesheet
+from .theme import (
+    active_palette, get_category_sticker, get_palette, get_status_sticker,
+    get_stylesheet, is_dark_theme, set_active_theme,
+)
 from .widgets import (
     ACTIVE_STATUSES, STATUS_LABELS, AsyncJobs, DownloadProgressDialog, SegmentProgressWidget,
     SpeedChartWidget, confirm_download_removal, is_http_url, plain_label, size_label, update_table_cell,
 )
 
+_COUNT_ROLE = Qt.UserRole + 1
+_CATEGORY_ROLE = Qt.UserRole + 2
+_STATUS_ROLE = Qt.UserRole + 3
+
 
 class EngineSignalBridge(QObject):
     event_received = pyqtSignal(str, dict)
     browser_download_requested = pyqtSignal(dict)
+    shutdown_requested = pyqtSignal()
+    show_requested = pyqtSignal()
 
     def on_engine_event(self, event, payload):
         self.event_received.emit(event, payload)
@@ -48,24 +57,254 @@ class EngineSignalBridge(QObject):
         self.browser_download_requested.emit(dict(payload))
 
 
+def _is_dark_widget(widget) -> bool:
+    return is_dark_theme()
+
+
+class _SidebarItemDelegate(QStyledItemDelegate):
+    """Render Notion sidebar rows with decorative sticker dots and right-aligned muted counts."""
+
+    def paint(self, painter, option, index):
+        dark = _is_dark_widget(option.widget)
+        pal = get_palette("dark" if dark else "light")
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        row_rect = QRectF(option.rect).adjusted(2, 1, -2, -1)
+        if selected:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(pal["sidebar_active"]))
+            painter.drawRoundedRect(row_rect, 5, 5)
+            # Subtle Notion Blue active indicator bar
+            painter.setBrush(QColor(pal["primary"]))
+            painter.drawRoundedRect(QRectF(row_rect.left() + 2, row_rect.top() + 6, 3, row_rect.height() - 12), 1.5, 1.5)
+        elif hovered:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(pal["sidebar_hover"]))
+            painter.drawRoundedRect(row_rect, 5, 5)
+
+        key = index.data(Qt.UserRole) or "all"
+        dot_hex, _, _ = get_category_sticker(key, dark)
+        dot_x = row_rect.left() + 13
+        dot_y = row_rect.center().y()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(dot_hex))
+        painter.drawEllipse(QPointF(dot_x, dot_y), 3.6, 3.6)
+
+        count = index.data(_COUNT_ROLE)
+        count_text = str(count) if count is not None else ""
+        count_w = 0
+        if count_text:
+            cfont = QFont(option.font)
+            cfont.setPointSizeF(8.5)
+            cfont.setWeight(QFont.Medium)
+            painter.setFont(cfont)
+            count_w = painter.fontMetrics().horizontalAdvance(count_text) + 12
+            painter.setPen(QColor(pal["ink_muted"] if selected else pal["ink_faint"]))
+            count_rect = QRectF(row_rect.right() - count_w, row_rect.top(), count_w - 8, row_rect.height())
+            painter.drawText(count_rect, Qt.AlignRight | Qt.AlignVCenter, count_text)
+
+        label = str(index.data(Qt.DisplayRole) or "")
+        lfont = QFont(option.font)
+        lfont.setPointSizeF(9.3)
+        lfont.setWeight(QFont.DemiBold if selected else QFont.Normal)
+        painter.setFont(lfont)
+        painter.setPen(QColor(pal["ink"] if selected else pal["ink_secondary"]))
+        text_rect = QRectF(dot_x + 11, row_rect.top(), max(20, row_rect.width() - (dot_x - row_rect.left()) - 14 - count_w), row_rect.height())
+        elided = painter.fontMetrics().elidedText(label, Qt.ElideRight, int(text_rect.width()))
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        return QSize(hint.width(), 32)
+
+
+class _FilenameDelegate(QStyledItemDelegate):
+    """Render filename cell with a subtle category sticker dot and clean bold text."""
+
+    def paint(self, painter, option, index):
+        dark = _is_dark_widget(option.widget)
+        pal = get_palette("dark" if dark else "light")
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if selected:
+            painter.fillRect(option.rect, QColor(pal["selection"]))
+        elif hovered:
+            painter.fillRect(option.rect, QColor(pal["row_hover"]))
+        painter.setPen(QPen(QColor(pal["hairline"]), 1))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+
+        cat_key = index.data(_CATEGORY_ROLE) or "General"
+        dot_hex, _, _ = get_category_sticker(cat_key, dark)
+        cx = option.rect.left() + 14
+        cy = option.rect.center().y()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(dot_hex))
+        painter.drawEllipse(QPointF(cx, cy), 3.8, 3.8)
+
+        text = str(index.data(Qt.DisplayRole) or "")
+        font = QFont(option.font)
+        font.setWeight(QFont.Medium)
+        painter.setFont(font)
+        painter.setPen(QColor(pal["ink"]))
+        rect = option.rect.adjusted(26, 0, -10, 0)
+        elided = painter.fontMetrics().elidedText(text, Qt.ElideMiddle, max(20, rect.width()))
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+        painter.restore()
+
+
+class _PillBadgeDelegate(QStyledItemDelegate):
+    """Draw Notion multi-select / status pills with optional semantic dot."""
+
+    def __init__(self, kind: str, parent=None):
+        super().__init__(parent)
+        self._kind = kind
+
+    def paint(self, painter, option, index):
+        dark = _is_dark_widget(option.widget)
+        pal = get_palette("dark" if dark else "light")
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if selected:
+            painter.fillRect(option.rect, QColor(pal["selection"]))
+        elif hovered:
+            painter.fillRect(option.rect, QColor(pal["row_hover"]))
+        painter.setPen(QPen(QColor(pal["hairline"]), 1))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+
+        text = str(index.data(Qt.DisplayRole) or "")
+        if not text:
+            painter.restore()
+            return
+        if self._kind == "category":
+            key = index.data(_CATEGORY_ROLE) or "General"
+            dot_hex, bg_hex, fg_hex = get_category_sticker(key, dark)
+            show_dot = False
+        else:
+            key = index.data(_STATUS_ROLE) or "paused"
+            dot_hex, bg_hex, fg_hex = get_status_sticker(key, dark)
+            show_dot = True
+
+        font = QFont(option.font)
+        font.setPointSizeF(8.3)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        max_pill_w = max(36, option.rect.width() - 14)
+        dot_space = 11 if show_dot else 0
+        elided = fm.elidedText(text, Qt.ElideRight, max(16, max_pill_w - 16 - dot_space))
+        pill_w = min(max_pill_w, fm.horizontalAdvance(elided) + 16 + dot_space)
+        pill_h = 22
+        pill_x = option.rect.left() + 8
+        pill_y = option.rect.center().y() - pill_h / 2
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(bg_hex))
+        painter.drawRoundedRect(pill_rect, 5, 5)
+
+        text_left = pill_rect.left() + 8
+        if show_dot:
+            painter.setBrush(QColor(dot_hex))
+            painter.drawEllipse(QPointF(pill_rect.left() + 9, pill_rect.center().y()), 3.0, 3.0)
+            text_left = pill_rect.left() + 16
+
+        painter.setPen(QColor(fg_hex))
+        painter.drawText(
+            QRectF(text_left, pill_rect.top(), pill_rect.right() - text_left - 6, pill_rect.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            elided,
+        )
+        painter.restore()
+
+
 class _ProgressDelegate(QStyledItemDelegate):
+    """Minimal Notion inline progress track + tabular percentage label."""
+
     def paint(self, painter, option, index):
         value = index.data(Qt.UserRole)
         if value is None:
             super().paint(painter, option, index)
             return
-        style = option.widget.style() if option.widget is not None else QApplication.style()
-        style.drawPrimitive(QStyle.PE_PanelItemViewItem, option, painter, option.widget)
-        bar = QStyleOptionProgressBar()
-        bar.rect = option.rect.adjusted(5, 4, -5, -4)
-        bar.state = option.state
-        bar.palette = option.palette
-        bar.minimum, bar.maximum = 0, 1000
-        bar.progress = min(1000, max(0, round(value * 10)))
-        bar.text = f"{value:.1f}%"
-        bar.textVisible = True
-        bar.textAlignment = Qt.AlignCenter
-        style.drawControl(QStyle.CE_ProgressBar, bar, painter, option.widget)
+        dark = _is_dark_widget(option.widget)
+        pal = get_palette("dark" if dark else "light")
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if selected:
+            painter.fillRect(option.rect, QColor(pal["selection"]))
+        elif hovered:
+            painter.fillRect(option.rect, QColor(pal["row_hover"]))
+        painter.setPen(QPen(QColor(pal["hairline"]), 1))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
+
+        pct = max(0.0, min(100.0, float(value)))
+        status = index.data(_STATUS_ROLE) or ""
+        label_text = f"{pct:.0f}%" if pct >= 100 or pct == 0 else f"{pct:.1f}%"
+
+        font = QFont(option.font)
+        font.setPointSizeF(8.3)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        label_w = 40
+        track_rect = QRectF(
+            option.rect.left() + 8,
+            option.rect.center().y() - 3,
+            max(24, option.rect.width() - label_w - 18),
+            6,
+        )
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(pal["track"]))
+        painter.drawRoundedRect(track_rect, 3, 3)
+
+        if pct > 0:
+            fill_w = max(6.0, track_rect.width() * pct / 100.0)
+            fill_rect = QRectF(track_rect.left(), track_rect.top(), min(track_rect.width(), fill_w), track_rect.height())
+            if status == "error":
+                fill_color = pal["danger"]
+            elif pct >= 100 or status == "completed":
+                fill_color = pal["success"]
+            elif status == "paused":
+                fill_color = pal["ink_faint"]
+            else:
+                fill_color = pal["primary"]
+            painter.setBrush(QColor(fill_color))
+            painter.drawRoundedRect(fill_rect, 3, 3)
+
+        painter.setPen(QColor(pal["ink_muted"]))
+        label_rect = QRectF(track_rect.right() + 6, option.rect.top(), label_w, option.rect.height())
+        painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter, label_text)
+        painter.restore()
+
+
+def _brand_monogram(dark: bool) -> QPixmap:
+    pixmap = QPixmap(26, 26)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    bg = QColor("#f1f0ee" if dark else "#111110")
+    fg = QColor("#191919" if dark else "#ffffff")
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(bg)
+    painter.drawRoundedRect(QRectF(1, 1, 24, 24), 6, 6)
+    font = QFont("Inter", 12, QFont.Bold)
+    painter.setFont(font)
+    painter.setPen(fg)
+    painter.drawText(QRectF(0, 0, 26, 26), Qt.AlignCenter, "N")
+    painter.end()
+    return pixmap
 
 
 def _app_icon():
@@ -78,7 +317,7 @@ def _app_icon():
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor("#5158d5"))
+    painter.setBrush(QColor("#0075de"))
     painter.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
     pen = QPen(QColor("#ffffff"), 5)
     pen.setCapStyle(Qt.RoundCap)
@@ -142,7 +381,6 @@ def _bring_window_to_front(widget):
         if fg_tid and fg_tid != cur_tid:
             attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
         try:
-            # Briefly pulse TOPMOST -> NOTOPMOST to reliably appear over Chrome/Edge without sticking forever
             user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
@@ -166,6 +404,8 @@ class MainWindow(QMainWindow):
         self.signals = EngineSignalBridge(self)
         self.signals.event_received.connect(self._on_engine_event, Qt.QueuedConnection)
         self.signals.browser_download_requested.connect(self._on_browser_download, Qt.QueuedConnection)
+        self.signals.shutdown_requested.connect(self._quit, Qt.QueuedConnection)
+        self.signals.show_requested.connect(self._show_window, Qt.QueuedConnection)
         self.engine.add_listener(self.signals.on_engine_event)
         self._quitting = False
         self._shutdown_done = False
@@ -180,13 +420,14 @@ class MainWindow(QMainWindow):
         self._histories = {}
         self._tree_items = {}
         self._user_dialog = None
+        self._status_filter = "all"
 
         self.setWindowTitle("NovaIDM")
         self.setWindowIcon(_app_icon())
         QApplication.setWindowIcon(self.windowIcon())
-        self.setMinimumSize(860, 540)
-        self.resize(1280, 780)
-        self._build_toolbar()
+        self.setMinimumSize(920, 580)
+        self.resize(1320, 820)
+        self._build_actions()
         self._build_workspace()
         self._build_status()
         self._build_tray()
@@ -205,49 +446,173 @@ class MainWindow(QMainWindow):
         self.bridge = bridge
         if bridge is not None:
             bridge.on_browser_download_request = self.handle_browser_download_request
+            bridge.on_shutdown_request = self.signals.shutdown_requested.emit
+            bridge.on_show_request = self.signals.show_requested.emit
 
     def handle_browser_download_request(self, payload):
         """FastAPI callback. It can be called from any non-Qt thread."""
         self.signals.on_browser_download_request(payload)
 
-    def _build_toolbar(self):
-        toolbar = QToolBar("下载操作", self)
-        toolbar.setObjectName("downloadsToolbar")
-        toolbar.setMovable(False)
-        self.addToolBar(Qt.TopToolBarArea, toolbar)
-
-        def action(label, slot, shortcut=None, checkable=False):
-            item = QAction(label, self, checkable=checkable)
-            item.triggered.connect(slot)
+    def _build_actions(self):
+        def make(label, slot, shortcut=None, checkable=False):
+            act = QAction(label, self, checkable=checkable)
+            act.triggered.connect(slot)
             if shortcut:
-                item.setShortcut(shortcut)
-            toolbar.addAction(item)
-            return item
+                act.setShortcut(shortcut)
+            self.addAction(act)
+            return act
 
-        new = action("新建下载", lambda: self._open_add(), "Ctrl+N")
-        toolbar.widgetForAction(new).setObjectName("primary")
-        self.resume_action = action("继续", lambda: self._operate(self.engine.start_task))
-        self.pause_action = action("暂停", lambda: self._operate(self.engine.pause_task))
-        action("全部暂停", self._pause_all)
-        self.delete_action = action("删除", lambda: self._delete(False), "Delete")
-        toolbar.addSeparator()
-        action("批量抓取", self._batch)
-        action("计划任务", self._schedule)
-        action("设置", self._settings)
-        action("浏览器扩展", self._extension)
-        toolbar.addSeparator()
-        self.ai_action = action("✨ AI 助手", self._toggle_ai, checkable=True)
-        self.theme_action = action("切换为浅色", self._toggle_theme)
+        self.new_action = make("+ 新建下载", lambda: self._open_add(), "Ctrl+N")
+        self.resume_action = make("继续", lambda: self._operate(self.engine.start_task))
+        self.pause_action = make("暂停", lambda: self._operate(self.engine.pause_task))
+        self.pause_all_action = make("全部暂停", self._pause_all)
+        self.delete_action = make("删除", lambda: self._delete(False), "Delete")
+        self.ai_action = make("✦ AI 助手", self._toggle_ai, checkable=True)
+        self.theme_action = make("深色", self._toggle_theme)
+
+    def _make_action_button(self, action, object_name="headerGhost"):
+        btn = QToolButton()
+        btn.setObjectName(object_name)
+        btn.setDefaultAction(action)
+        btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
 
     def _build_workspace(self):
         root = QWidget()
         self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(10, 10, 10, 8)
-        layout.setSpacing(8)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(1)
+        outer.addWidget(self.splitter, 1)
+
+        # ── Left Notion Sidebar ───────────────────────────────────────────────
+        sidebar = QFrame(objectName="sidebarPanel")
+        sidebar.setMinimumWidth(205)
+        sidebar.setMaximumWidth(295)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(12, 0, 12, 12)
+        side_layout.setSpacing(10)
+
+        brand_bar = QWidget(objectName="sidebarBrand")
+        brand_bar.setFixedHeight(52)
+        brand_row = QHBoxLayout(brand_bar)
+        brand_row.setContentsMargins(4, 0, 0, 0)
+        brand_row.setSpacing(9)
+        self.brand_icon = plain_label()
+        self.brand_icon.setFixedSize(26, 26)
+        brand_row.addWidget(self.brand_icon)
+        brand = plain_label("NovaIDM")
+        brand.setObjectName("brandTitle")
+        brand_row.addWidget(brand)
+        brand_row.addStretch()
+        self.theme_btn = self._make_action_button(self.theme_action, "iconGhost")
+        self.theme_btn.setToolTip("切换浅色 / 深色主题")
+        brand_row.addWidget(self.theme_btn)
+        side_layout.addWidget(brand_bar)
+
+        self.search = QLineEdit()
+        self.search.setObjectName("sidebarSearch")
+        self.search.setPlaceholderText("搜索文件名或链接…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._refresh)
+        side_layout.addWidget(self.search)
+
+        nav_eyebrow = plain_label("视图与分类")
+        nav_eyebrow.setObjectName("eyebrow")
+        nav_eyebrow.setContentsMargins(6, 4, 0, 0)
+        side_layout.addWidget(nav_eyebrow)
+
+        self.tree = QTreeWidget()
+        self.tree.setObjectName("sidebarTree")
+        self.tree.setHeaderHidden(True)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setIndentation(0)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setMouseTracking(True)
+        self.tree.setItemDelegate(_SidebarItemDelegate(self.tree))
+        side_layout.addWidget(self.tree, 1)
+        self._rebuild_category_tree()
+        self.tree.currentItemChanged.connect(self._refresh)
+
+        divider = QFrame(objectName="sidebarDivider")
+        divider.setFixedHeight(1)
+        side_layout.addWidget(divider)
+
+        tools_eyebrow = plain_label("工具与扩展")
+        tools_eyebrow.setObjectName("eyebrow")
+        tools_eyebrow.setContentsMargins(6, 2, 0, 0)
+        side_layout.addWidget(tools_eyebrow)
+
+        tools_col = QVBoxLayout()
+        tools_col.setSpacing(2)
+        for label, slot in (
+            ("⊞  批量导入与抓取", self._batch),
+            ("◷  队列与计划任务", self._schedule),
+            ("⬡  浏览器扩展", self._extension),
+            ("⚙  偏好设置", self._settings),
+        ):
+            btn = QPushButton(label, objectName="sidebarBtn")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(slot)
+            tools_col.addWidget(btn)
+        side_layout.addLayout(tools_col)
+        self.splitter.addWidget(sidebar)
+
+        # ── Main Document Canvas ──────────────────────────────────────────────
+        canvas = QFrame(objectName="canvasPanel")
+        canvas_layout = QVBoxLayout(canvas)
+        canvas_layout.setContentsMargins(0, 0, 0, 0)
+        canvas_layout.setSpacing(0)
+
+        # Slim Notion Top Bar
+        top_bar = QFrame(objectName="topHeaderBar")
+        top_bar.setFixedHeight(52)
+        top_row = QHBoxLayout(top_bar)
+        top_row.setContentsMargins(24, 0, 20, 0)
+        top_row.setSpacing(6)
+
+        self.breadcrumb = plain_label("NovaIDM  /  全部任务")
+        self.breadcrumb.setObjectName("breadcrumb")
+        top_row.addWidget(self.breadcrumb)
+        top_row.addStretch()
+
+        top_row.addWidget(self._make_action_button(self.resume_action))
+        top_row.addWidget(self._make_action_button(self.pause_action))
+        top_row.addWidget(self._make_action_button(self.pause_all_action))
+        top_row.addWidget(self._make_action_button(self.delete_action))
+
+        vdiv = QFrame(objectName="headerDivider")
+        vdiv.setFixedSize(1, 18)
+        top_row.addSpacing(4)
+        top_row.addWidget(vdiv)
+        top_row.addSpacing(4)
+
+        top_row.addWidget(self._make_action_button(self.ai_action, "aiToggle"))
+        top_row.addSpacing(4)
+        new_btn = QPushButton("+ 新建下载", objectName="primaryPill")
+        new_btn.setCursor(Qt.PointingHandCursor)
+        new_btn.clicked.connect(lambda: self._open_add())
+        top_row.addWidget(new_btn)
+        canvas_layout.addWidget(top_bar)
+
+        # Inner Document Body
+        content = QWidget()
+        center_layout = QVBoxLayout(content)
+        center_layout.setContentsMargins(24, 18, 24, 14)
+        center_layout.setSpacing(12)
+
+        # Clipboard callout banner
         self.banner = QFrame(objectName="clipboardBanner")
         banner_layout = QHBoxLayout(self.banner)
+        banner_layout.setContentsMargins(14, 9, 12, 9)
+        banner_layout.setSpacing(10)
         self.banner_text = plain_label()
+        self.banner_text.setObjectName("calloutText")
         self.banner_text.setWordWrap(True)
         banner_layout.addWidget(self.banner_text, 1)
         download = QPushButton("立即下载", objectName="primary")
@@ -257,98 +622,193 @@ class MainWindow(QMainWindow):
         banner_layout.addWidget(download)
         banner_layout.addWidget(ignore)
         self.banner.hide()
-        layout.addWidget(self.banner)
+        center_layout.addWidget(self.banner)
 
-        self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.setChildrenCollapsible(False)
-        layout.addWidget(self.splitter, 1)
-        sidebar = QFrame(objectName="surface")
-        sidebar.setMinimumWidth(165)
-        sidebar.setMaximumWidth(290)
-        side_layout = QVBoxLayout(sidebar)
-        brand = plain_label("NovaIDM")
-        brand.setObjectName("sectionTitle")
-        side_layout.addWidget(brand)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索文件名或链接")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._refresh)
-        side_layout.addWidget(self.search)
-        self.tree = QTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(12)
-        self.tree.setUniformRowHeights(True)
-        side_layout.addWidget(self.tree, 1)
-        self._rebuild_category_tree()
-        self.tree.currentItemChanged.connect(self._refresh)
-        self.splitter.addWidget(sidebar)
+        # Page Title & Quiet Summary Pills
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        self.view_title = plain_label("全部任务")
+        self.view_title.setObjectName("viewTitle")
+        title_row.addWidget(self.view_title)
+        title_row.addStretch()
+        self.metric_active = plain_label("传输中 0")
+        self.metric_active.setObjectName("metricPill")
+        self.metric_speed = plain_label("0 B/s")
+        self.metric_speed.setObjectName("metricPill")
+        self.metric_completed = plain_label("已完成 0")
+        self.metric_completed.setObjectName("metricPill")
+        for pill in (self.metric_active, self.metric_speed, self.metric_completed):
+            title_row.addWidget(pill)
+        center_layout.addLayout(title_row)
 
-        center = QWidget()
-        center_layout = QVBoxLayout(center)
-        center_layout.setContentsMargins(4, 0, 4, 0)
+        # Inline Database View Status Filter Bar
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self._filter_group = QButtonGroup(self)
+        self._filter_group.setExclusive(True)
+        self._filter_buttons = {}
+        for key, label in (
+            ("all", "全部"),
+            ("active", "下载中"),
+            ("paused", "已暂停"),
+            ("completed", "已完成"),
+            ("error", "失败"),
+        ):
+            chip = QPushButton(label, objectName="filterChip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setChecked(key == "all")
+            chip.clicked.connect(lambda _checked=False, status_key=key: self._set_status_filter(status_key))
+            self._filter_group.addButton(chip)
+            self._filter_buttons[key] = chip
+            filter_row.addWidget(chip)
+        filter_row.addStretch()
+        self.visible_count_label = plain_label("0 项任务")
+        self.visible_count_label.setObjectName("fieldHint")
+        filter_row.addWidget(self.visible_count_label)
+        center_layout.addLayout(filter_row)
+
+        # Database Table + Empty State Stack
+        self.table_stack = QStackedWidget()
         self.table = QTableWidget(0, 9)
+        self.table.setObjectName("taskTable")
         self.table.setHorizontalHeaderLabels(
-            ("文件名", "分类", "大小", "状态", "进度", "下载速度", "剩余时间", "线程数", "添加时间")
+            ("文件名", "分类", "大小", "状态", "进度", "下载速度", "剩余时间", "线程", "添加时间")
         )
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
+        self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
+        self.table.setMouseTracking(True)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.verticalHeader().setDefaultSectionSize(40)
         header = self.table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        header.setMinimumSectionSize(50)
-        for column, width in enumerate((95, 88, 86, 105, 104, 85, 65, 129), start=1):
+        header.setMinimumSectionSize(52)
+        for column, width in enumerate((98, 88, 98, 128, 98, 76, 52, 136), start=1):
             self.table.setColumnWidth(column, width)
+        self.table.setItemDelegateForColumn(0, _FilenameDelegate(self.table))
+        self.table.setItemDelegateForColumn(1, _PillBadgeDelegate("category", self.table))
+        self.table.setItemDelegateForColumn(3, _PillBadgeDelegate("status", self.table))
         self.table.setItemDelegateForColumn(4, _ProgressDelegate(self.table))
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.cellDoubleClicked.connect(self._double_click)
         self.table.itemSelectionChanged.connect(self._selection_changed)
-        center_layout.addWidget(self.table, 1)
+        self.table_stack.addWidget(self.table)
 
+        # Calm Notion Empty State Card
+        empty_page = QWidget()
+        empty_outer = QVBoxLayout(empty_page)
+        empty_outer.setContentsMargins(0, 12, 0, 12)
+        empty_outer.addStretch(1)
+        empty_card = QFrame(objectName="emptyCard")
+        empty_card.setMaximumWidth(440)
+        empty_card_layout = QVBoxLayout(empty_card)
+        empty_card_layout.setContentsMargins(32, 30, 32, 30)
+        empty_card_layout.setSpacing(10)
+        empty_card_layout.setAlignment(Qt.AlignCenter)
+        self.empty_title = plain_label("暂无下载任务")
+        self.empty_title.setObjectName("emptyTitle")
+        self.empty_title.setAlignment(Qt.AlignCenter)
+        self.empty_subtitle = plain_label("粘贴下载链接或使用浏览器扩展自动接管，多线程分片高速下载。")
+        self.empty_subtitle.setObjectName("emptySubtitle")
+        self.empty_subtitle.setWordWrap(True)
+        self.empty_subtitle.setAlignment(Qt.AlignCenter)
+        empty_btn_row = QHBoxLayout()
+        empty_btn_row.setSpacing(8)
+        empty_btn_row.setAlignment(Qt.AlignCenter)
+        self.empty_primary_btn = QPushButton("+ 新建下载", objectName="primaryPill")
+        self.empty_primary_btn.setCursor(Qt.PointingHandCursor)
+        self.empty_primary_btn.clicked.connect(lambda: self._open_add())
+        self.empty_reset_btn = QPushButton("清除筛选")
+        self.empty_reset_btn.setCursor(Qt.PointingHandCursor)
+        self.empty_reset_btn.clicked.connect(self._clear_filters)
+        self.empty_reset_btn.hide()
+        empty_btn_row.addWidget(self.empty_primary_btn)
+        empty_btn_row.addWidget(self.empty_reset_btn)
+        empty_card_layout.addWidget(self.empty_title)
+        empty_card_layout.addWidget(self.empty_subtitle)
+        empty_card_layout.addSpacing(6)
+        empty_card_layout.addLayout(empty_btn_row)
+        empty_outer.addWidget(empty_card, 0, Qt.AlignCenter)
+        empty_outer.addStretch(2)
+        self.table_stack.addWidget(empty_page)
+        center_layout.addWidget(self.table_stack, 1)
+
+        # Collapsible Bottom Transfer Inspector
+        inspector_bar = QHBoxLayout()
+        inspector_bar.setSpacing(8)
         self.detail_toggle = QToolButton()
+        self.detail_toggle.setObjectName("headerGhost")
         self.detail_toggle.setText("传输详情")
         self.detail_toggle.setCheckable(True)
         self.detail_toggle.setChecked(True)
         self.detail_toggle.setArrowType(Qt.DownArrow)
         self.detail_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        center_layout.addWidget(self.detail_toggle, alignment=Qt.AlignLeft)
-        self.detail = QFrame(objectName="surface")
+        self.detail_toggle.setCursor(Qt.PointingHandCursor)
+        inspector_bar.addWidget(self.detail_toggle)
+        inspector_bar.addStretch()
+        self.open_detail_btn = QPushButton("打开详情窗口", objectName="headerGhost")
+        self.open_detail_btn.setCursor(Qt.PointingHandCursor)
+        self.open_detail_btn.clicked.connect(self._open_selected_progress)
+        self.open_detail_btn.setEnabled(False)
+        inspector_bar.addWidget(self.open_detail_btn)
+        center_layout.addLayout(inspector_bar)
+
+        self.detail = QFrame(objectName="inspectorCard")
         details = QHBoxLayout(self.detail)
+        details.setContentsMargins(16, 12, 16, 12)
+        details.setSpacing(18)
         progress_column = QVBoxLayout()
-        self.detail_name = plain_label("选择任务以查看分片进度")
-        self.detail_name.setMaximumHeight(25)
+        progress_column.setSpacing(6)
+        self.detail_name = plain_label("选择任务以查看分片进度与实时速率")
+        self.detail_name.setObjectName("cardTitle")
+        self.detail_name.setMaximumHeight(22)
         progress_column.addWidget(self.detail_name)
+        self.detail_meta = plain_label("点击表格中的任意任务行可查看详细分片分布")
+        self.detail_meta.setObjectName("fieldHint")
+        progress_column.addWidget(self.detail_meta)
         self.segments = SegmentProgressWidget()
         progress_column.addWidget(self.segments)
         progress_column.addStretch()
-        details.addLayout(progress_column, 1)
+        details.addLayout(progress_column, 5)
+
+        insp_div = QFrame(objectName="headerDivider")
+        insp_div.setFixedWidth(1)
+        details.addWidget(insp_div)
+
         self.chart = SpeedChartWidget()
-        details.addWidget(self.chart, 2)
+        details.addWidget(self.chart, 6)
         center_layout.addWidget(self.detail)
         self.detail_toggle.toggled.connect(self.detail.setVisible)
         self.detail_toggle.toggled.connect(
             lambda visible: self.detail_toggle.setArrowType(Qt.DownArrow if visible else Qt.RightArrow)
         )
-        self.splitter.addWidget(center)
+
+        canvas_layout.addWidget(content, 1)
+        self.splitter.addWidget(canvas)
         self.splitter.setStretchFactor(1, 1)
 
+        # ── Right Notion AI Panel ─────────────────────────────────────────────
         self.assistant = AIAssistantPanel(self.engine, self.gpt_service, self.selected_task_id)
         self.assistant.collapse_requested.connect(lambda: self.ai_action.setChecked(False))
         self.ai_action.toggled.connect(self.assistant.setVisible)
         self.splitter.addWidget(self.assistant)
         self.assistant.hide()
-        self.splitter.setSizes([182, 990, 320])
+        self.splitter.setSizes([232, 1088, 340])
 
     def _build_status(self):
         status = self.statusBar()
+        status.setSizeGripEnabled(False)
         self.speed_status = plain_label()
+        self.speed_status.setObjectName("fieldHint")
         status.addWidget(self.speed_status, 1)
-        self.bridge_status = plain_label()
+        self.bridge_status = QToolButton()
         self.bridge_status.setObjectName("badge")
+        self.bridge_status.clicked.connect(self._retry_bridge)
         status.addPermanentWidget(self.bridge_status)
         self.gpt_status = plain_label()
         self.gpt_status.setObjectName("badge")
@@ -360,7 +820,9 @@ class MainWindow(QMainWindow):
             self.speed_limit.addItem(f"{rate} KB/s", rate)
         self._preset_limit_count = self.speed_limit.count()
         self.speed_limit.activated.connect(self._change_limit)
-        status.addPermanentWidget(plain_label("全局限速"))
+        limit_lbl = plain_label("全局限速")
+        limit_lbl.setObjectName("fieldHint")
+        status.addPermanentWidget(limit_lbl)
         status.addPermanentWidget(self.speed_limit)
 
     def _build_tray(self):
@@ -390,6 +852,24 @@ class MainWindow(QMainWindow):
     def _show_window(self):
         _bring_window_to_front(self)
 
+    def _set_status_filter(self, status_key: str):
+        self._status_filter = status_key
+        self._refresh()
+
+    def _clear_filters(self):
+        self.search.clear()
+        self._status_filter = "all"
+        if "all" in self._filter_buttons:
+            self._filter_buttons["all"].setChecked(True)
+        if "all" in self._tree_items:
+            self.tree.setCurrentItem(self._tree_items["all"][0])
+        self._refresh()
+
+    def _open_selected_progress(self):
+        task_id = self.selected_task_id()
+        if task_id:
+            self._show_progress(task_id)
+
     def _rebuild_category_tree(self):
         current = self.tree.currentItem()
         selected = current.data(0, Qt.UserRole) if current else "all"
@@ -403,6 +883,7 @@ class MainWindow(QMainWindow):
             ):
                 item = QTreeWidgetItem([label])
                 item.setData(0, Qt.UserRole, key)
+                item.setData(0, _COUNT_ROLE, 0)
                 self.tree.addTopLevelItem(item)
                 self._tree_items[key] = (item, label)
             self.tree.setCurrentItem(self._tree_items.get(selected, self._tree_items["all"])[0])
@@ -419,27 +900,73 @@ class MainWindow(QMainWindow):
             return task.status in ("queued", "scheduled", "paused")
         return task.category == key
 
+    @staticmethod
+    def _matches_status_filter(task, status_key):
+        if status_key == "all":
+            return True
+        if status_key == "active":
+            return task.status in ACTIVE_STATUSES or task.status in ("queued", "scheduled")
+        if status_key == "paused":
+            return task.status == "paused"
+        if status_key == "completed":
+            return task.status == "completed"
+        if status_key == "error":
+            return task.status == "error"
+        return True
+
+    @staticmethod
+    def _set_badge_state(widget, state: str):
+        if widget.property("state") != state:
+            widget.setProperty("state", state)
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+
     def _refresh(self):
         if self._quitting:
             return
         tasks = self.engine.get_all_tasks()
         current = self.tree.currentItem()
         category = current.data(0, Qt.UserRole) if current else "all"
+        category_label = self._tree_items.get(category, (None, "全部任务"))[1]
+        self.view_title.setText(category_label)
+        self.breadcrumb.setText(f"NovaIDM  /  {category_label}")
+
         search = self.search.text().strip().casefold()
         visible = [
             task for task in tasks
             if self._in_filter(task, category)
+            and self._matches_status_filter(task, self._status_filter)
             and (not search or search in task.filename.casefold() or search in task.url.casefold())
         ]
-        for key, (item, label) in self._tree_items.items():
-            title = f"{label}  {sum(self._in_filter(task, key) for task in tasks)}"
-            if title != item.text(0):
-                item.setText(0, title)
+        for key, (item, _label) in self._tree_items.items():
+            count = sum(self._in_filter(task, key) for task in tasks)
+            if item.data(0, _COUNT_ROLE) != count:
+                item.setData(0, _COUNT_ROLE, count)
         self._refresh_table(visible)
 
+        # Switch smoothly between table and calm Notion empty state
+        has_filters = bool(search or self._status_filter != "all" or category != "all")
+        if visible:
+            self.table_stack.setCurrentIndex(0)
+        else:
+            if tasks and has_filters:
+                self.empty_title.setText("没有匹配的任务")
+                self.empty_subtitle.setText("尝试切换状态筛选条件或清空搜索关键词。")
+                self.empty_reset_btn.show()
+            else:
+                self.empty_title.setText("暂无下载任务")
+                self.empty_subtitle.setText("粘贴下载链接或使用浏览器扩展自动接管，多线程分片高速下载。")
+                self.empty_reset_btn.hide()
+            self.table_stack.setCurrentIndex(1)
+        self.visible_count_label.setText(f"{len(visible)} 项任务")
+
         active = 0
+        completed = 0
         speed = 0.0
         for task in tasks:
+            if task.status == "completed":
+                completed += 1
             if task.status in ACTIVE_STATUSES:
                 active += 1
                 speed += task.speed
@@ -447,16 +974,41 @@ class MainWindow(QMainWindow):
             elif task.id in self._histories and self._histories[task.id][-1] != 0:
                 self._histories[task.id].append(0)
         self._refresh_detail()
-        self.speed_status.setText(f"总速度 {format_speed(speed)}    ·    传输中 {active}")
-        self.bridge_status.setText(
-            "浏览器桥接在线" if self.bridge is not None and self.bridge.is_running else "浏览器桥接离线"
-        )
-        self.gpt_status.setText(
-            f"GPT · {self.config_manager.config.gpt.model}" if self.gpt_service.is_configured() else "GPT 未配置"
-        )
+
+        self.metric_active.setText(f"传输中 {active}")
+        self.metric_speed.setText(format_speed(speed))
+        self.metric_completed.setText(f"已完成 {completed}")
+        self.speed_status.setText(f"总速度 {format_speed(speed)}  ·  活动任务 {active}  ·  全部 {len(tasks)}")
+
+        self._refresh_bridge_status()
+
+        gpt_ok = self.gpt_service.is_configured()
+        self.gpt_status.setText(f"✦ {self.config_manager.config.gpt.model}" if gpt_ok else "GPT 未配置")
+        self._set_badge_state(self.gpt_status, "ai" if gpt_ok else "")
+
         self._sync_limit()
         if self._browser_queue and QApplication.activeModalWidget() is None:
             QTimer.singleShot(0, self._next_browser_download)
+
+    def _refresh_bridge_status(self):
+        bridge = self.bridge
+        if bridge is not None and bridge.is_running:
+            text, tooltip, state = "● 浏览器桥接在线", "浏览器桥接在线", "online"
+        elif bridge is not None and bridge.is_starting:
+            text, tooltip, state = "◌ 正在启动浏览器桥接", "正在启动浏览器桥接", ""
+        else:
+            text, tooltip, state = "○ 浏览器桥接离线", "浏览器桥接不可用", "offline"
+            if bridge is not None:
+                tooltip = "\n".join(filter(None, (bridge.last_error, "点击重试")))
+        self.bridge_status.setText(text)
+        self.bridge_status.setToolTip(tooltip)
+        self.bridge_status.setEnabled(bridge is not None and state == "offline")
+        self._set_badge_state(self.bridge_status, state)
+
+    def _retry_bridge(self):
+        if self.bridge is not None and not self.bridge.is_running:
+            self.bridge.start()
+            self._refresh_bridge_status()
 
     def _refresh_table(self, tasks):
         ids = tuple(task.id for task in tasks)
@@ -491,13 +1043,19 @@ class MainWindow(QMainWindow):
             )
             for column, value in enumerate(values):
                 cell = update_table_cell(self.table, row, column, value)
-                if column == 4 and cell.data(Qt.UserRole) != task.progress:
-                    cell.setData(Qt.UserRole, task.progress)
-                    cell.setData(Qt.AccessibleTextRole, f"{task.progress:.1f}%")
-                elif column == 3:
-                    cell.setToolTip(task.error_message or scheduled or status)
-                elif column == 0:
+                if column == 0:
+                    cell.setData(_CATEGORY_ROLE, task.category)
                     cell.setToolTip(f"{task.filename}\n{task.url}")
+                elif column == 1:
+                    cell.setData(_CATEGORY_ROLE, task.category)
+                elif column == 3:
+                    cell.setData(_STATUS_ROLE, task.status)
+                    cell.setToolTip(task.error_message or scheduled or status)
+                elif column == 4:
+                    if cell.data(Qt.UserRole) != task.progress:
+                        cell.setData(Qt.UserRole, task.progress)
+                        cell.setData(Qt.AccessibleTextRole, f"{task.progress:.1f}%")
+                    cell.setData(_STATUS_ROLE, task.status)
         del blocker
         self._update_toolbar()
 
@@ -526,15 +1084,24 @@ class MainWindow(QMainWindow):
         self.resume_action.setEnabled(bool(states & {"paused", "error", "scheduled", "queued"}))
         self.pause_action.setEnabled(bool(states & (ACTIVE_STATUSES | {"queued", "scheduled"})))
         self.delete_action.setEnabled(bool(states))
+        self.open_detail_btn.setEnabled(bool(self.selected_task_id()))
 
     def _refresh_detail(self):
         task_id = self.selected_task_id()
         task = self.engine.get_task(task_id) if task_id else None
         if task_id != self._detail_id or task:
-            text = task.filename if task else "选择任务以查看分片进度"
+            text = task.filename if task else "选择任务以查看分片进度与实时速率"
             metrics = self.detail_name.fontMetrics()
-            self.detail_name.setText(metrics.elidedText(text, Qt.ElideMiddle, max(140, self.segments.width())))
+            self.detail_name.setText(metrics.elidedText(text, Qt.ElideMiddle, max(160, self.segments.width())))
             self.detail_name.setToolTip(text if task else "")
+            if task:
+                status_text = STATUS_LABELS.get(task.status, task.status)
+                range_text = "支持断点续传" if task.supports_range else "单流传输"
+                self.detail_meta.setText(
+                    f"{status_text}  ·  {size_label(task.total_size)}  ·  {task.threads} 线程  ·  {range_text}"
+                )
+            else:
+                self.detail_meta.setText("点击表格中的任意任务行可查看详细分片分布")
             self.segments.set_task(task)
             self._detail_id = task_id
         self.chart.set_samples(self._histories.get(task_id, ()))
@@ -676,36 +1243,45 @@ class MainWindow(QMainWindow):
         self.ai_action.setChecked(True)
         self.assistant.show()
         sizes = self.splitter.sizes()
-        if sizes[2] < 300:
-            width = max(300, min(390, self.width() // 3))
-            self.splitter.setSizes([sizes[0], max(360, self.width() - sizes[0] - width), width])
+        if sizes[2] < 310:
+            width = max(320, min(400, self.width() // 3))
+            self.splitter.setSizes([sizes[0], max(420, self.width() - sizes[0] - width), width])
         self.assistant.input.setFocus(Qt.OtherFocusReason)
 
     def _apply_theme(self):
         theme = self.config_manager.config.theme
-        dark = theme != "light"
+        set_active_theme(theme)
+        dark = is_dark_theme()
+        pal_tokens = active_palette()
         palette = QPalette()
-        for role, pair in (
-            (QPalette.Window, ("#111827", "#f4f6fb")),
-            (QPalette.WindowText, ("#eef2ff", "#182641")),
-            (QPalette.Base, ("#1b2537", "#ffffff")),
-            (QPalette.AlternateBase, ("#202c40", "#eef2f9")),
-            (QPalette.Text, ("#eef2ff", "#182641")),
-            (QPalette.Button, ("#1b2537", "#ffffff")),
-            (QPalette.ButtonText, ("#eef2ff", "#182641")),
-            (QPalette.Highlight, ("#344777", "#dce5ff")),
-            (QPalette.HighlightedText, ("#eef2ff", "#182641")),
+        for role, key in (
+            (QPalette.Window, "canvas"),
+            (QPalette.WindowText, "ink"),
+            (QPalette.Base, "surface"),
+            (QPalette.AlternateBase, "canvas_soft"),
+            (QPalette.Text, "ink"),
+            (QPalette.Button, "surface"),
+            (QPalette.ButtonText, "ink_secondary"),
+            (QPalette.Highlight, "selection"),
+            (QPalette.HighlightedText, "ink"),
+            (QPalette.PlaceholderText, "ink_faint"),
         ):
-            palette.setColor(role, QColor(pair[0 if dark else 1]))
+            palette.setColor(role, QColor(pal_tokens[key]))
         QApplication.setPalette(palette)
         QApplication.instance().setStyleSheet(get_stylesheet(theme))
-        self.theme_action.setText("切换为浅色" if dark else "切换为深色")
+        self.brand_icon.setPixmap(_brand_monogram(dark))
+        self.theme_action.setText("☀" if dark else "☾")
+        self.theme_action.setToolTip("切换为浅色（Notion 暖白）" if dark else "切换为深色（Notion 炭黑）")
         self.assistant.refresh_theme()
+        self.tree.viewport().update()
+        self.table.viewport().update()
+        self.segments.update()
+        self.chart.update()
 
     def _toggle_theme(self):
         config = self.config_manager.config
         previous = config.theme
-        config.theme = "dark" if previous == "light" else "light"
+        config.theme = "light" if str(previous or "").strip().lower() == "dark" else "dark"
         try:
             self.config_manager.save()
         except OSError as exc:
@@ -793,8 +1369,8 @@ class MainWindow(QMainWindow):
         add("计算 MD5 / SHA256 校验和", lambda: self._hashes(task_id), complete)
         menu.addSeparator()
         gpt = self.gpt_service.is_configured()
-        add("✨ AI 智能重命名", lambda: self._rename_task(task_id), gpt and not active and task.status != "queued")
-        add("✨ AI 总结文件内容", lambda: self._summarize(task_id), complete and gpt)
+        add("✦ AI 智能重命名", lambda: self._rename_task(task_id), gpt and not active and task.status != "queued")
+        add("✦ AI 总结文件内容", lambda: self._summarize(task_id), complete and gpt)
         menu.addSeparator()
         add("删除任务（保留文件）", lambda: self._delete(False, ids))
         add("删除任务及本地文件", lambda: self._delete(True, ids))
@@ -956,4 +1532,3 @@ class MainWindow(QMainWindow):
                 self.bridge.stop()
         finally:
             self.engine.shutdown()
-
