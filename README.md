@@ -11,13 +11,13 @@ NovaIDM 是面向 Windows 的本地多线程下载管理器。默认桌面端使
 - **独立下载确认窗与简略进度卡**：浏览器扩展接管下载后，弹出可自由拖动的独立下载确认窗（不打断主窗口状态）；点击「立即下载」后默认收缩为实时简略进度浮窗，支持暂停/继续、后台运行、打开主界面及完成后直达文件/目录。
 - **浏览器扩展（Manifest V3）**：支持 Chrome 与 Edge 下载接管、音视频嗅探、批量发送与网页抓取；网页视频悬浮条可自由拖动并按站点记忆位置。
 
-## 直接运行 Windows 可执行程序（推荐）
+## 下载与运行（推荐）
 
-已打包的独立桌面程序位于 `dist\NovaIDM\` 目录，开箱即用，无需安装 Python 或 Node.js（仅需系统自带的 Edge WebView2 Runtime，Windows 11 默认内置）：
+普通用户无需安装 Python 或 Node.js，直接前往 [GitHub Releases](https://github.com/engioneAC/NovaIDM/releases) 下载最新的 Windows 便携版压缩包（仅需系统自带的 Edge WebView2 Runtime，Windows 11 默认内置）：
 
-1. 双击运行 `dist\NovaIDM\NovaIDM.exe`。
-2. 首次启动会自动在同级 `dist\NovaIDM\data\` 目录生成配置（`config.json`）、任务数据库（`novaidm.db`）与 WebView2 缓存，整目录可便携拷贝。
-3. 配套浏览器扩展已随包复制在 `dist\NovaIDM\extension\` 目录，可直接加载到 Chrome / Edge。
+1. 解压压缩包至任意目录，双击运行 `NovaIDM.exe`。
+2. 首次启动会自动在同级 `data\` 目录生成配置（`config.json`）、任务数据库（`novaidm.db`）与 WebView2 缓存，整目录可便携拷贝。
+3. 配套浏览器扩展已随包附带在解压目录的 `extension\` 文件夹中，可直接加载到 Chrome / Edge。
 4. 启动后也可在浏览器中访问本地 Web 控制台，默认地址为 `http://127.0.0.1:17890/`。
 
 > **说明**：程序内置单实例启动保护与托盘常驻，重复启动不会弹出多个窗口；在系统托盘右键菜单可随时显示主界面、新建下载、全部暂停或退出程序。
@@ -25,7 +25,7 @@ NovaIDM 是面向 Windows 的本地多线程下载管理器。默认桌面端使
 ## 安装 Chrome / Edge 扩展
 
 1. 在浏览器打开 `chrome://extensions` 或 `edge://extensions`，开启右上角「开发者模式」。
-2. 点击「加载已解压的扩展程序」，选择 `dist\NovaIDM\extension`（便携版）或项目根目录下的 `extension`（源码版）。
+2. 点击「加载已解压的扩展程序」，选择便携版解压目录中的 `extension` 或源码根目录下的 `extension`。
 3. 在 NovaIDM 桌面端「设置 → 浏览器扩展」中查看桥接端口与认证令牌（或直接点击「打开扩展目录」），填入扩展设置页并点击测试连接。
 4. 按需在扩展中启用下载接管或网页视频浮条，在桌面端「设置 → 文件类型拦截」调整接管后缀与确认弹窗行为。
 
@@ -74,3 +74,7 @@ python -u tests/test_core.py
 node tests/test_floating_drag.js
 node tests/test_douyin_extension.js
 ```
+
+## 开源协议
+
+本项目源码基于 [MIT License](LICENSE) 开源。默认发布的 Windows 便携版基于 `pywebview` / Edge WebView2 构建，不包含 `PyQt5`；源码模式下若选择使用 `--legacy-qt` 备用界面，需自行安装并遵循 PyQt5 对应许可协议。
