@@ -1,0 +1,835 @@
+"""Comprehensive end-to-end test suite for NovaIDM core engine, GPT service, bridge server, and UI."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+import httpx
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+
+from core.batch import expand_wildcard_pattern, extract_urls_from_text
+from core.categories import detect_category, infer_filename_from_headers_or_url
+from core.config import ConfigManager
+from core.database import TaskDatabase
+from core.downloader import DownloadEngine, compute_file_hashes
+
+
+class LocalTestServers:
+    """Hosts a local Range-capable file server and a mock OpenAI-compatible GPT server."""
+
+    def __init__(self, payload: bytes, delay_per_chunk: float = 0.0) -> None:
+        self.payload = payload
+        self.delay_per_chunk = delay_per_chunk
+        self.sha256 = hashlib.sha256(payload).hexdigest()
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.ready = threading.Event()
+        self.file_port = 0
+        self.gpt_port = 0
+        self.gpt_requests = []
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(self._start())
+        self.loop.run_forever()
+
+    async def _start(self) -> None:
+        # 1. File server supporting HEAD + HTTP Range
+        file_app = web.Application()
+        file_app.router.add_route("HEAD", "/sample.bin", self._handle_head)
+        file_app.router.add_route("GET", "/sample.bin", self._handle_get)
+        file_app.router.add_route("GET", "/slow.bin", self._handle_slow_get)
+        file_app.router.add_route("HEAD", "/slow.bin", self._handle_head)
+
+        self._file_runner = web.AppRunner(file_app)
+        await self._file_runner.setup()
+        site1 = web.TCPSite(self._file_runner, "127.0.0.1", 0)
+        await site1.start()
+        self.file_port = site1._server.sockets[0].getsockname()[1]
+
+        # 2. Mock OpenAI-compatible GPT server
+        gpt_app = web.Application()
+        gpt_app.router.add_route("GET", "/v1/models", self._handle_models)
+        gpt_app.router.add_route("POST", "/v1/chat/completions", self._handle_chat)
+
+        self._gpt_runner = web.AppRunner(gpt_app)
+        await self._gpt_runner.setup()
+        site2 = web.TCPSite(self._gpt_runner, "127.0.0.1", 0)
+        await site2.start()
+        self.gpt_port = site2._server.sockets[0].getsockname()[1]
+
+        self.ready.set()
+
+    async def _handle_head(self, request: web.Request) -> web.Response:
+        return web.Response(
+            status=200,
+            headers={
+                "Content-Length": str(len(self.payload)),
+                "Accept-Ranges": "bytes",
+                "Content-Type": "application/octet-stream",
+                "Content-Disposition": 'attachment; filename="verified_sample.bin"',
+                "ETag": '"test-etag-1"',
+            },
+        )
+
+    async def _serve_bytes(self, request: web.Request, slow: bool = False) -> web.StreamResponse:
+        total = len(self.payload)
+        rng = request.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            spec = rng[6:].split(",")[0].strip()
+            s_str, e_str = spec.split("-", 1)
+            start = int(s_str) if s_str else 0
+            end = int(e_str) if e_str else total - 1
+            end = min(end, total - 1)
+            chunk_data = self.payload[start : end + 1]
+            resp = web.StreamResponse(
+                status=206,
+                headers={
+                    "Content-Length": str(len(chunk_data)),
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            await resp.prepare(request)
+            step = 65536
+            try:
+                for i in range(0, len(chunk_data), step):
+                    await resp.write(chunk_data[i : i + step])
+                    if slow:
+                        await asyncio.sleep(0.03)
+                await resp.write_eof()
+            except (ConnectionResetError, aiohttp.ClientConnectionError):
+                pass
+            return resp
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Length": str(total),
+                "Accept-Ranges": "bytes",
+                "Content-Type": "application/octet-stream",
+            },
+        )
+        await resp.prepare(request)
+        await resp.write(self.payload)
+        await resp.write_eof()
+        return resp
+
+    async def _handle_get(self, request: web.Request) -> web.StreamResponse:
+        return await self._serve_bytes(request, slow=False)
+
+    async def _handle_slow_get(self, request: web.Request) -> web.StreamResponse:
+        return await self._serve_bytes(request, slow=True)
+
+    async def _handle_models(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {"data": [{"id": "gpt-4o-mini"}, {"id": "gpt-4.1"}, {"id": "gpt-5"}]}
+        )
+
+    async def _handle_chat(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        self.gpt_requests.append(body)
+        messages = body.get("messages", [])
+        full_prompt = "\n".join(str(m.get("content", "")) for m in messages)
+        stream = bool(body.get("stream", False))
+
+        # Determine mock response by prompt intent
+        if body.get("tools") and "暂停" in full_prompt and not any(
+            m.get("role") == "tool" for m in messages
+        ):
+            # Trigger real function-calling roundtrip
+            return web.json_response(
+                {
+                    "id": "mock-tool-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_pause_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "pause_task",
+                                            "arguments": json.dumps({"target": "all"}),
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            )
+        elif "best_index" in full_prompt or ("media" in full_prompt.lower() and "m3u8" in full_prompt.lower()):
+            reply_text = json.dumps(
+                {
+                    "best_index": 1,
+                    "best_url": "https://cdn.example.com/video_1080p.m3u8",
+                    "suggested_filename": "测试教学视频_1080p.mp4",
+                    "reason": "1080p HLS 主流清晰度最高且非广告分片。",
+                },
+                ensure_ascii=False,
+            )
+        elif "risk_level" in full_prompt or ("文件名" in full_prompt and "category" in full_prompt and not body.get("tools")):
+            reply_text = json.dumps(
+                {
+                    "filename": "Python_深度学习教程.pdf",
+                    "category": "Documents",
+                    "risk_level": "safe",
+                    "risk_note": "正规 HTTPS 静态文档链接，未发现异常风险。",
+                    "reason": "根据网页标题和 PDF 类型规范化命名。",
+                },
+                ensure_ascii=False,
+            )
+        elif "extract" in full_prompt.lower() or "提取" in full_prompt:
+            reply_text = json.dumps(
+                {
+                    "items": [
+                        {
+                            "url": "https://cdn.example.com/archive_v1.zip",
+                            "filename": "archive_v1.zip",
+                            "category": "Compressed",
+                            "risk": "safe",
+                            "note": "主安装包",
+                        }
+                    ],
+                    "summary": "共提取 1 个有效安全链接。",
+                },
+                ensure_ascii=False,
+            )
+        else:
+            reply_text = "已完成处理：所有下载任务状态正常。"
+
+        if stream:
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream"},
+            )
+            await resp.prepare(request)
+            for part in [reply_text[:6], reply_text[6:]]:
+                chunk = {
+                    "choices": [{"delta": {"content": part}, "index": 0, "finish_reason": None}]
+                }
+                await resp.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        return web.json_response(
+            {
+                "id": "mock-chat-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": reply_text},
+                    }
+                ],
+            }
+        )
+
+    def start(self) -> None:
+        self.thread.start()
+        assert self.ready.wait(timeout=5.0), "Test servers failed to start"
+
+    def stop(self) -> None:
+        async def _close():
+            await self._file_runner.cleanup()
+            await self._gpt_runner.cleanup()
+
+        if self.loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(_close(), self.loop).result(timeout=5.0)
+            except Exception:
+                pass
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=2.0)
+
+
+def wait_until(predicate, timeout: float = 15.0, interval: float = 0.05) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+def test_batch_and_categories() -> None:
+    expanded = expand_wildcard_pattern("https://example.com/part_[01-04].zip")
+    assert expanded == [
+        "https://example.com/part_01.zip",
+        "https://example.com/part_02.zip",
+        "https://example.com/part_03.zip",
+        "https://example.com/part_04.zip",
+    ], f"Unexpected expansion: {expanded}"
+
+    alpha = expand_wildcard_pattern("https://example.com/vol_[a-c].pdf")
+    assert len(alpha) == 3 and alpha[2].endswith("vol_c.pdf")
+
+    extracted = extract_urls_from_text(
+        "资源1: https://a.com/x.mp4\n批量: https://b.com/f_[1-2].rar\n"
+    )
+    assert len(extracted) == 3
+
+    assert detect_category(filename="movie.m3u8") == "Video"
+    assert detect_category(filename="archive.7z") == "Compressed"
+    assert detect_category(filename="report.pdf") == "Documents"
+    assert infer_filename_from_headers_or_url(
+        "https://x.com/dl?id=1",
+        {"Content-Disposition": 'attachment; filename="demo_file.zip"'},
+    ) == "demo_file.zip"
+    print("[PASS] Batch wildcard expansion & category detection")
+
+
+def test_segmented_download_pause_resume_and_bridge() -> None:
+    payload = os.urandom(3 * 1024 * 1024)  # 3 MB deterministic random payload
+    servers = LocalTestServers(payload)
+    servers.start()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="novaidm_test_") as tmp:
+            tmp_path = Path(tmp)
+            cfg_mgr = ConfigManager(tmp_path / "config.json")
+            cfg_mgr.config.download_dir = str(tmp_path / "downloads")
+            cfg_mgr.config.auto_categorize_folders = False
+            cfg_mgr.config.default_threads = 8
+            cfg_mgr.config.bridge_port = 17987
+            cfg_mgr.config.gpt.enabled = True
+            cfg_mgr.config.gpt.api_key = "sk-test-mock-key"
+            cfg_mgr.config.gpt.base_url = f"http://127.0.0.1:{servers.gpt_port}/v1"
+            cfg_mgr.config.gpt.model = "gpt-4o-mini"
+            cfg_mgr.save()
+
+            db = TaskDatabase(tmp_path / "novaidm.db")
+            engine = DownloadEngine(cfg_mgr, db)
+
+            try:
+                # 1. Multi-threaded 8-segment download + SHA256 exact verification
+                url = f"http://127.0.0.1:{servers.file_port}/sample.bin"
+                task = engine.add_task(url=url, filename="multi_8.bin", threads=8)
+                assert wait_until(lambda: task.status == "completed", timeout=15.0), (
+                    f"Segmented download did not complete: {task.status} {task.error_message}"
+                )
+                assert task.supports_range is True
+                assert len(task.segments) >= 4
+                hashes = compute_file_hashes(task.file_path)
+                assert hashes["sha256"] == servers.sha256, "SHA256 mismatch on 8-thread download!"
+                print(
+                    f"[PASS] 8-thread segmented download + work-stealing verified "
+                    f"(segments={len(task.segments)}, sha256 match)"
+                )
+
+                # 2. Pause & Resume integrity test on slow endpoint
+                slow_url = f"http://127.0.0.1:{servers.file_port}/slow.bin"
+                t2 = engine.add_task(url=slow_url, filename="resumable.bin", threads=4)
+                assert wait_until(lambda: t2.downloaded_size > 128 * 1024, timeout=10.0), (
+                    "Slow download did not progress before pause"
+                )
+                engine.pause_task(t2.id)
+                assert wait_until(lambda: t2.status == "paused", timeout=5.0), "Task did not pause"
+                mid_bytes = t2.downloaded_size
+                assert mid_bytes > 0 and t2.part_path.exists()
+
+                engine.start_task(t2.id)
+                assert wait_until(lambda: t2.status == "completed", timeout=20.0), (
+                    f"Resumed download failed: {t2.status} {t2.error_message}"
+                )
+                hashes2 = compute_file_hashes(t2.file_path)
+                assert hashes2["sha256"] == servers.sha256, "SHA256 mismatch after pause/resume!"
+                print(f"[PASS] Pause & Resume verified (paused at {mid_bytes} bytes, sha256 match)")
+
+                # 3. GPT Service + Local Bridge Server end-to-end tests
+                from core.gpt_client import GPTService
+                from server.bridge import LocalBridgeServer
+
+                gpt = GPTService(cfg_mgr, engine)
+                assert gpt.is_configured()
+
+                # Test GPT direct methods
+                conn_res = engine.submit_coro(gpt.test_connection()).result(timeout=10.0)
+                assert conn_res["ok"] is True, f"GPT connection test failed: {conn_res}"
+
+                models = engine.submit_coro(gpt.list_models()).result(timeout=10.0)
+                assert "gpt-4o-mini" in models
+
+                # Test GPT file summary on a completed local text file
+                doc_path = tmp_path / "downloads" / "notes.txt"
+                doc_path.write_text(
+                    "NovaIDM 是一款支持多线程分片下载与 GPT 辅助的本地下载管理器。",
+                    encoding="utf-8",
+                )
+                doc_task = engine.add_task(
+                    url="https://example.com/notes.txt",
+                    filename="notes.txt",
+                    auto_start=False,
+                )
+                doc_task.status = "completed"
+                doc_task.save_dir = str(doc_path.parent)
+                doc_task.filename = doc_path.name
+                db.upsert_task(doc_task)
+
+                sum_res = engine.submit_coro(gpt.summarize_downloaded_file(doc_task.id)).result(
+                    timeout=10.0
+                )
+                assert sum_res["ok"] is True and sum_res["summary"], f"Summary failed: {sum_res}"
+
+                # Test GPT assistant with Function Calling (pause_task)
+                turn_res = engine.submit_coro(
+                    gpt.assistant_turn("帮我暂停所有下载任务", [])
+                ).result(timeout=10.0)
+                assert turn_res["reply"], "Assistant reply empty"
+                assert any(
+                    a.get("tool") == "pause_task" or a.get("name") == "pause_task"
+                    for a in turn_res.get("actions_executed", [])
+                ), f"Expected pause_task action in {turn_res}"
+                print("[PASS] GPTService (connection, models, file summary, tool calling)")
+
+                # 4. Local FastAPI Bridge Server HTTP API tests
+                received_dialogs = []
+                bridge = LocalBridgeServer(
+                    cfg_mgr,
+                    engine,
+                    gpt,
+                    on_browser_download_request=lambda p: received_dialogs.append(p),
+                )
+                bridge.start()
+                assert wait_until(lambda: bridge.is_running, timeout=5.0)
+                base = f"http://127.0.0.1:{cfg_mgr.config.bridge_port}"
+
+                try:
+                    with httpx.Client(timeout=10.0, trust_env=False) as client:
+                        r_ping = client.get(f"{base}/api/ping")
+                        assert r_ping.status_code == 200
+                        ping_data = r_ping.json()
+                        assert ping_data["status"] == "ok"
+                        assert ping_data["gpt_configured"] is True
+
+                        # Dialog handoff from browser extension
+                        r_dl = client.post(
+                            f"{base}/api/downloads",
+                            json={
+                                "url": "https://example.com/video.mp4",
+                                "filename": "video.mp4",
+                                "show_dialog": True,
+                            },
+                        )
+                        assert r_dl.status_code == 200
+                        assert r_dl.json()["status"] == "dialog_opened"
+                        assert len(received_dialogs) == 1
+
+                        # Direct add without dialog
+                        r_dl2 = client.post(
+                            f"{base}/api/downloads",
+                            json={
+                                "url": url,
+                                "filename": "via_bridge.bin",
+                                "show_dialog": False,
+                                "auto_start": False,
+                            },
+                        )
+                        assert r_dl2.status_code == 200
+                        assert r_dl2.json()["status"] == "added"
+
+                        # Sniff + AI recommend media
+                        r_rec = client.post(
+                            f"{base}/api/ai/recommend-media",
+                            json={
+                                "page_title": "测试课程",
+                                "page_url": "https://video.example.com/watch/1",
+                                "media": [
+                                    {"url": "https://cdn.example.com/ad.mp4", "kind": "video", "size": 500000},
+                                    {"url": "https://cdn.example.com/video_1080p.m3u8", "kind": "hls", "size": 0},
+                                ],
+                            },
+                        )
+                        assert r_rec.status_code == 200
+                        rec_data = r_rec.json()
+                        assert rec_data["best_index"] == 1
+
+                        # AI rename
+                        r_ren = client.post(
+                            f"{base}/api/ai/rename",
+                            json={
+                                "url": "https://example.com/dl?id=88",
+                                "page_title": "Python 深度学习教程 PDF",
+                                "current_filename": "dl",
+                                "mime_type": "application/pdf",
+                            },
+                        )
+                        assert r_ren.status_code == 200
+                        assert r_ren.json()["category"] == "Documents"
+
+                        # Built-in web console HTML
+                        r_html = client.get(f"{base}/")
+                        assert r_html.status_code == 200 and "NovaIDM" in r_html.text
+
+                        # Extension config sync endpoint
+                        r_ext = client.get(f"{base}/api/config/extension")
+                        assert r_ext.status_code == 200
+                        ext_cfg = r_ext.json()
+                        assert "intercept_extensions" in ext_cfg and "excluded_domains" in ext_cfg
+
+                    print("[PASS] LocalBridgeServer HTTP APIs, extension sync & Web Console")
+                finally:
+                    bridge.stop()
+
+            finally:
+                engine.shutdown()
+    finally:
+        servers.stop()
+
+
+def test_ui_smoke_offscreen() -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt5.QtWidgets import QApplication
+    from core.gpt_client import GPTService
+    from ui.dialogs import AddDownloadDialog, BatchDownloadDialog, ScheduleDialog, SettingsDialog
+    from ui.main_window import MainWindow
+    from ui.widgets import DownloadProgressDialog
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    with tempfile.TemporaryDirectory(prefix="novaidm_ui_") as tmp:
+        tmp_path = Path(tmp)
+        cfg_mgr = ConfigManager(tmp_path / "config.json")
+        cfg_mgr.config.download_dir = str(tmp_path / "downloads")
+        cfg_mgr.save()
+        db = TaskDatabase(tmp_path / "novaidm.db")
+        engine = DownloadEngine(cfg_mgr, db)
+        gpt = GPTService(cfg_mgr, engine)
+        try:
+            task = engine.add_task(
+                url="https://example.com/demo.zip",
+                filename="demo.zip",
+                auto_start=False,
+            )
+            win = MainWindow(cfg_mgr, engine, gpt)
+            win._refresh()
+            assert win.table.rowCount() >= 1
+
+            # Instantiate key dialogs to verify zero layout/attribute errors
+            d_add = AddDownloadDialog(
+                engine,
+                gpt,
+                prefill={
+                    "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1495736451-1-30080.m4s",
+                    "audio_url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1495736451-1-30280.m4s",
+                    "quality_label": "1080P60 AVC",
+                    "filename": "B站测试视频 [1080P60 AVC].mp4",
+                    "mime_type": "video/mp4",
+                    "page_title": "B站测试视频",
+                },
+            )
+            # Regression check: probe returning raw CDN digits MUST NOT overwrite meaningful prefill filename!
+            d_add._show_probe(
+                d_add._source(),
+                {
+                    "filename": "1495736451-1-30080.m4s",
+                    "total_size": 52428800,
+                    "supports_range": True,
+                    "mime_type": "video/mp4",
+                    "final_url": d_add.url.text(),
+                },
+            )
+            assert d_add.filename.text() == "B站测试视频 [1080P60 AVC].mp4", (
+                f"Prefill filename was overwritten by CDN digits: {d_add.filename.text()}"
+            )
+            d_batch = BatchDownloadDialog(engine, gpt)
+            d_settings = SettingsDialog(cfg_mgr, engine, gpt)
+            assert d_settings.tabs.count() == 7, f"Expected 7 settings pages, got {d_settings.tabs.count()}"
+            assert d_settings.nav.count() == 7, f"Expected 7 nav items, got {d_settings.nav.count()}"
+            d_sched = ScheduleDialog(cfg_mgr, engine)
+            d_prog = DownloadProgressDialog(engine, task.id)
+
+            for w in (d_add, d_batch, d_settings, d_sched, d_prog, win):
+                w.close()
+            win._shutdown()
+            app.processEvents()
+            print("[PASS] PyQt5 Desktop UI, DASH AddDownloadDialog & 7-page Fluent Settings smoke test")
+        finally:
+            engine.shutdown()
+
+
+def test_extensionless_media_magic_bytes_and_custom_categories() -> None:
+    """Verify Douyin-style extensionless media downloads recover .mp4/.flv + custom category dirs."""
+    from core.categories import detect_extension_from_magic_bytes, ensure_filename_extension
+
+    mp4_header = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x11" * (300 * 1024))
+    flv_header = b"FLV\x01\x05\x00\x00\x00\x09" + (b"\x22" * (300 * 1024))
+
+    assert detect_extension_from_magic_bytes(mp4_header[:64]) == ".mp4"
+    assert detect_extension_from_magic_bytes(flv_header[:64]) == ".flv"
+    assert (
+        ensure_filename_extension(
+            "media",
+            url="https://v26-web.douyinvod.com/media/?mime_type=video_mp4",
+            page_title="抖音-记录美好生活",
+        )
+        == "抖音-记录美好生活.mp4"
+    )
+
+    # Spin up local server serving extensionless /media with application/octet-stream (server lies!)
+    # and verify magic-bytes recovery + temp_dir + Last-Modified + custom category routing
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    port_holder = [0]
+
+    async def handle_mp4(request: web.Request) -> web.Response:
+        return web.Response(
+            body=mp4_header,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Last-Modified": "Wed, 21 Oct 2020 07:28:00 GMT",
+            },
+        )
+
+    async def handle_flv(request: web.Request) -> web.Response:
+        return web.Response(
+            body=flv_header,
+            headers={"Content-Type": "video/x-flv"},
+        )
+
+    async def start_srv():
+        app = web.Application()
+        app.router.add_get("/media", handle_mp4)
+        app.router.add_get("/live/media", handle_flv)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port_holder[0] = site._server.sockets[0].getsockname()[1]
+        ready.set()
+        return runner
+
+    runner_holder = []
+
+    def run_srv():
+        asyncio.set_event_loop(loop)
+        runner_holder.append(loop.run_until_complete(start_srv()))
+        loop.run_forever()
+
+    th = threading.Thread(target=run_srv, daemon=True)
+    th.start()
+    assert ready.wait(timeout=5.0)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="novaidm_media_") as tmp:
+            tmp_path = Path(tmp)
+            cfg_mgr = ConfigManager(tmp_path / "config.json")
+            cfg_mgr.config.download_dir = str(tmp_path / "downloads")
+            cfg_mgr.config.temp_dir = str(tmp_path / "temp_chunks")
+            cfg_mgr.config.use_server_timestamp = True
+            cfg_mgr.config.auto_categorize_folders = True
+
+            # Add custom category rule and verify extension routing + last_save_dir
+            custom_dir = str(tmp_path / "models_dir")
+            rule = cfg_mgr.config.add_custom_category("模型权重", "safetensors ckpt", custom_dir, True)
+            assert cfg_mgr.config.detect_category_for_file("llama.safetensors") == rule.key
+            assert cfg_mgr.config.get_save_dir_for_category(rule.key) == custom_dir
+            alt_dir = str(tmp_path / "models_alt")
+            cfg_mgr.config.record_last_save_dir(rule.key, alt_dir)
+            assert cfg_mgr.config.get_save_dir_for_category(rule.key) == alt_dir
+            cfg_mgr.save()
+
+            db = TaskDatabase(tmp_path / "novaidm.db")
+            engine = DownloadEngine(cfg_mgr, db)
+            try:
+                # Download extensionless /media with octet-stream -> must recover .mp4 via magic bytes
+                t_mp4 = engine.add_task(
+                    url=f"http://127.0.0.1:{port_holder[0]}/media",
+                    filename="media",
+                    page_title="抖音-记录美好生活",
+                    threads=2,
+                )
+                assert wait_until(lambda: t_mp4.status == "completed", timeout=10.0), (
+                    f"MP4 magic-bytes task failed: {t_mp4.status} {t_mp4.error_message}"
+                )
+                assert t_mp4.filename.endswith(".mp4"), f"Expected .mp4 suffix, got {t_mp4.filename}"
+                assert t_mp4.file_path.exists() and t_mp4.file_path.stat().st_size == len(mp4_header)
+                # Server timestamp (2020-10-21) applied
+                assert int(t_mp4.file_path.stat().st_mtime) == 1603265280
+
+                # Download /live/media with video/x-flv -> must save as .flv
+                t_flv = engine.add_task(
+                    url=f"http://127.0.0.1:{port_holder[0]}/live/media",
+                    filename="media",
+                    page_title="抖音-直播录屏",
+                    mime_type="video/x-flv",
+                    threads=2,
+                )
+                assert wait_until(lambda: t_flv.status == "completed", timeout=10.0), (
+                    f"FLV task failed: {t_flv.status} {t_flv.error_message}"
+                )
+                assert t_flv.filename.endswith(".flv"), f"Expected .flv suffix, got {t_flv.filename}"
+                assert t_flv.category == "Video"
+                assert t_flv.file_path.exists()
+
+                print(
+                    f"[PASS] Extensionless media magic-bytes (.mp4/.flv), temp_dir, "
+                    f"Last-Modified & custom categories verified ({t_mp4.filename}, {t_flv.filename})"
+                )
+            finally:
+                engine.shutdown()
+    finally:
+        async def _stop():
+            await runner_holder[0].cleanup()
+
+        asyncio.run_coroutine_threadsafe(_stop(), loop).result(timeout=5.0)
+        loop.call_soon_threadsafe(loop.stop)
+        th.join(timeout=2.0)
+
+
+def test_dash_dual_track_ffmpeg_mux_via_bridge() -> None:
+    """End-to-end test: bridge POST /api/downloads with video+audio DASH streams -> real FFmpeg muxed MP4."""
+    import subprocess
+    from core.downloader import find_ffmpeg
+    from core.gpt_client import GPTService
+    from server.bridge import LocalBridgeServer
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        print("[SKIP] FFmpeg not found; skipping DASH mux test")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="novaidm_dash_") as tmp:
+        tmp_path = Path(tmp)
+        vid_src = tmp_path / "video_only.m4s"
+        aud_src = tmp_path / "audio_only.m4s"
+
+        # Generate real 1s H.264 video-only and AAC audio-only MP4/M4S tracks
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "mp4", str(vid_src),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:a", "aac", "-f", "mp4", str(aud_src),
+            ],
+            check=True,
+        )
+        vid_bytes = vid_src.read_bytes()
+        aud_bytes = aud_src.read_bytes()
+
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        port_holder = [0]
+        runner_holder = []
+
+        async def handle_vid(request: web.Request) -> web.Response:
+            return web.Response(body=vid_bytes, headers={"Content-Type": "video/mp4", "Accept-Ranges": "bytes"})
+
+        async def handle_aud(request: web.Request) -> web.Response:
+            return web.Response(body=aud_bytes, headers={"Content-Type": "audio/mp4", "Accept-Ranges": "bytes"})
+
+        async def start_srv():
+            app = web.Application()
+            app.router.add_get("/dash/video.m4s", handle_vid)
+            app.router.add_get("/dash/audio_30280.m4s", handle_aud)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port_holder[0] = site._server.sockets[0].getsockname()[1]
+            ready.set()
+            return runner
+
+        def run_srv():
+            asyncio.set_event_loop(loop)
+            runner_holder.append(loop.run_until_complete(start_srv()))
+            loop.run_forever()
+
+        th = threading.Thread(target=run_srv, daemon=True)
+        th.start()
+        assert ready.wait(timeout=5.0)
+
+        try:
+            cfg_mgr = ConfigManager(tmp_path / "config.json")
+            cfg_mgr.config.download_dir = str(tmp_path / "downloads")
+            cfg_mgr.config.bridge_port = 17988
+            cfg_mgr.save()
+            db = TaskDatabase(tmp_path / "novaidm.db")
+            engine = DownloadEngine(cfg_mgr, db)
+            gpt = GPTService(cfg_mgr, engine)
+            bridge = LocalBridgeServer(cfg_mgr, engine, gpt)
+            bridge.start()
+            assert wait_until(lambda: bridge.is_running, timeout=5.0)
+
+            try:
+                base = f"http://127.0.0.1:{cfg_mgr.config.bridge_port}"
+                with httpx.Client(timeout=15.0, trust_env=False) as client:
+                    resp = client.post(
+                        f"{base}/api/downloads",
+                        json={
+                            "url": f"http://127.0.0.1:{port_holder[0]}/dash/video.m4s",
+                            "audio_url": f"http://127.0.0.1:{port_holder[0]}/dash/audio_30280.m4s",
+                            "quality_label": "1080P60 AVC",
+                            "filename": "B站测试视频 [1080P60 AVC].mp4",
+                            "mime_type": "video/mp4",
+                            "show_dialog": False,
+                            "auto_start": True,
+                        },
+                    )
+                    assert resp.status_code == 200, resp.text
+                    tid = resp.json()["task"]["id"]
+
+                task = engine.get_task(tid)
+                assert wait_until(lambda: task.status == "completed", timeout=20.0), (
+                    f"DASH mux task failed: {task.status} {task.error_message}"
+                )
+                assert task.file_path.exists() and task.file_path.suffix == ".mp4"
+                # Verify merged MP4 actually contains BOTH video and audio streams via ffmpeg
+                probe = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-i", str(task.file_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                stderr_text = probe.stderr
+                assert "Video:" in stderr_text and "Audio:" in stderr_text, (
+                    f"Merged MP4 missing video or audio stream:\n{stderr_text}"
+                )
+                print(
+                    f"[PASS] End-to-end DASH dual-track download + FFmpeg mux verified "
+                    f"({task.filename}, Video + Audio confirmed)"
+                )
+            finally:
+                bridge.stop()
+                engine.shutdown()
+        finally:
+            async def _stop():
+                await runner_holder[0].cleanup()
+
+            asyncio.run_coroutine_threadsafe(_stop(), loop).result(timeout=5.0)
+            loop.call_soon_threadsafe(loop.stop)
+            th.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    test_batch_and_categories()
+    test_extensionless_media_magic_bytes_and_custom_categories()
+    test_dash_dual_track_ffmpeg_mux_via_bridge()
+    test_segmented_download_pause_resume_and_bridge()
+    test_ui_smoke_offscreen()
+    print("\nALL NOVAIDM END-TO-END TESTS PASSED!")

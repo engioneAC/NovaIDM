@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NovaIDM</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header class="header">
+    <div class="brand-row">
+      <div class="brand"><img src="icons/icon32.png" alt=""><h1>NovaIDM</h1></div>
+      <div class="badges">
+        <span id="connection" class="pill" role="status">连接中</span>
+        <span id="model" class="pill model" hidden></span>
+      </div>
+    </div>
+    <div class="preferences">
+      <label class="switch"><input id="intercept" type="checkbox" role="switch" disabled><span>接管下载</span></label>
+      <label class="switch"><input id="floating" type="checkbox" role="switch" disabled><span>视频悬浮条</span></label>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="NovaIDM 功能">
+    <button id="tab-media" role="tab" aria-controls="media" aria-selected="true" type="button">嗅探媒体</button>
+    <button id="tab-tasks" role="tab" aria-controls="tasks" aria-selected="false" tabindex="-1" type="button">下载任务</button>
+    <button id="tab-add" role="tab" aria-controls="add" aria-selected="false" tabindex="-1" type="button">新建/抓取</button>
+    <button id="tab-settings" role="tab" aria-controls="settings" aria-selected="false" tabindex="-1" type="button">设置</button>
+  </nav>
+
+  <main>
+    <section id="media" role="tabpanel" aria-labelledby="tab-media">
+      <div class="actions media-actions">
+        <button id="download-media" type="button" disabled>⬇ 下载全部</button>
+        <button id="recommend" class="primary" type="button" disabled>✨ GPT 推荐最佳视频</button>
+      </div>
+      <div id="recommendation" class="detail" role="status" hidden></div>
+      <ul id="media-list" class="cards"></ul>
+    </section>
+
+    <section id="tasks" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+      <div id="task-speed" class="meta" hidden></div>
+      <ul id="task-list" class="cards"></ul>
+    </section>
+
+    <section id="add" role="tabpanel" aria-labelledby="tab-add" hidden>
+      <form id="download-form" class="stack">
+        <label for="download-url">下载链接</label>
+        <div class="actions inline">
+          <input id="download-url" type="url" placeholder="https://…" required>
+          <button class="primary" type="submit">发送下载</button>
+        </div>
+      </form>
+      <hr>
+      <button id="grab" class="wide" type="button">抓取当前页面全部链接</button>
+      <div id="grab-results" class="stack" hidden>
+        <label for="link-filter">筛选链接</label>
+        <input id="link-filter" type="search" placeholder="按名称或网址筛选">
+        <label class="check-row">
+          <input id="select-matches" type="checkbox">
+          <span>全选筛选结果</span>
+          <span id="selection-count" class="meta" aria-live="polite"></span>
+        </label>
+        <div id="links" class="link-list"></div>
+        <button id="send-batch" class="primary wide" type="button" disabled>发送选中链接</button>
+      </div>
+    </section>
+
+    <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <form id="settings-form" class="stack">
+        <label for="server-url">NovaIDM 服务地址</label>
+        <input id="server-url" type="url" placeholder="http://127.0.0.1:17890" required>
+        <label for="token">API Token（可选）</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false">
+        <label for="min-size">最小接管大小（MB）</label>
+        <input id="min-size" type="number" min="0" step="any" required aria-describedby="size-hint">
+        <div id="size-hint" class="meta">设为 0 时，仅按扩展名接管。</div>
+        <label class="switch"><input id="show-dialog" type="checkbox" role="switch"><span>显示下载确认对话框</span></label>
+        <label for="extensions">接管扩展名</label>
+        <textarea id="extensions" rows="3" placeholder="zip, mp4, pdf"></textarea>
+        <label for="domains">排除域名</label>
+        <textarea id="domains" rows="2" placeholder="localhost, 127.0.0.1"></textarea>
+        <div class="actions">
+          <button class="primary" type="submit">保存设置</button>
+          <button id="test" type="button">测试连接</button>
+        </div>
+        <button id="sync-rules" class="wide" type="button" disabled>🔄 从桌面端同步文件类型规则</button>
+      </form>
+    </section>
+    <div id="notice" class="notice" role="status" hidden></div>
+  </main>
+</body>
+</html>
