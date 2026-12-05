@@ -6,10 +6,10 @@
   panel.hidden = true;
   panel.setAttribute("aria-label", "NovaIDM 视频下载");
   panel.innerHTML = `
-    <div class="nova-bar">
+    <div class="nova-bar" title="NovaIDM · 拖动调整位置，双击手柄重置">
+      <span class="nova-drag" role="button" tabindex="0" aria-label="拖动下载条，双击重置位置" title="拖动调整位置，双击重置默认位置"><svg viewBox="0 0 8 12" aria-hidden="true"><circle cx="2" cy="2" r="1.1"/><circle cx="6" cy="2" r="1.1"/><circle cx="2" cy="6" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="2" cy="10" r="1.1"/><circle cx="6" cy="10" r="1.1"/></svg></span>
       <button class="nova-toggle" type="button" aria-expanded="false" aria-controls="nova-streams"></button>
-      <span class="nova-brand">NovaIDM</span>
-      <button class="nova-close" type="button" aria-label="关闭本页下载条">×</button>
+      <button class="nova-close" type="button" aria-label="关闭本页下载条" title="关闭">×</button>
     </div>
     <div id="nova-streams" class="nova-dropdown" hidden>
       <div class="nova-actions">
@@ -21,6 +21,8 @@
     </div>`;
   shadow.append(panel);
 
+  const bar = panel.querySelector(".nova-bar");
+  const dragHandle = panel.querySelector(".nova-drag");
   const toggle = panel.querySelector(".nova-toggle");
   const close = panel.querySelector(".nova-close");
   const dropdown = panel.querySelector(".nova-dropdown");
@@ -41,6 +43,12 @@
   let batchBusy = false;
   let styled = false;
   let frame = 0;
+  let customPos = null;
+  let dragState = null;
+  let suppressClickUntil = 0;
+  const POSITION_STORAGE_KEY = "floatingBarPositions";
+  const DRAG_THRESHOLD_PX = 4;
+  const VIEWPORT_MARGIN_PX = 8;
   const videos = new Set();
   const adaptedSite = /(?:^|\.)(?:bilibili\.com|youtube\.com|douyin\.com|tiktok\.com|xiaohongshu\.com|weibo\.(?:com|cn)|x\.com|twitter\.com)$/.test(location.hostname);
   const resizeObserver = new ResizeObserver(scheduleUpdate);
@@ -189,13 +197,84 @@
     return best;
   }
 
+  function clampPosition(x, y) {
+    const maxLeft = Math.max(VIEWPORT_MARGIN_PX, innerWidth - panel.offsetWidth - VIEWPORT_MARGIN_PX);
+    const maxTop = Math.max(VIEWPORT_MARGIN_PX, innerHeight - panel.offsetHeight - VIEWPORT_MARGIN_PX);
+    return {
+      x: Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(x, maxLeft))),
+      y: Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(y, maxTop)))
+    };
+  }
+
+  function applyPosition(x, y) {
+    const clamped = clampPosition(x, y);
+    panel.style.left = `${clamped.x}px`;
+    panel.style.top = `${clamped.y}px`;
+    return clamped;
+  }
+
+  function persistCustomPosition(pos) {
+    const hostKey = location.hostname || "_default";
+    try {
+      if (pos) sessionStorage.setItem("novaidm_floating_pos", JSON.stringify(pos));
+      else sessionStorage.removeItem("novaidm_floating_pos");
+    } catch {}
+    if (!chrome.storage?.local) return;
+    void chrome.storage.local.get({[POSITION_STORAGE_KEY]: {}}).then((stored) => {
+      const map = {...(stored[POSITION_STORAGE_KEY] || {})};
+      if (pos) {
+        delete map[hostKey];
+        map[hostKey] = pos;
+        const keys = Object.keys(map);
+        while (keys.length > 30) {
+          delete map[keys.shift()];
+        }
+      } else {
+        delete map[hostKey];
+      }
+      return chrome.storage.local.set({[POSITION_STORAGE_KEY]: map});
+    }).catch(() => {});
+  }
+
+  function restoreCustomPosition() {
+    try {
+      const raw = sessionStorage.getItem("novaidm_floating_pos");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Number.isFinite(parsed?.x) && Number.isFinite(parsed?.y)) {
+          customPos = {x: parsed.x, y: parsed.y};
+          return;
+        }
+      }
+    } catch {}
+    if (!chrome.storage?.local) return;
+    const hostKey = location.hostname || "_default";
+    void chrome.storage.local.get({[POSITION_STORAGE_KEY]: {}}).then((stored) => {
+      if (customPos) return;
+      const saved = stored[POSITION_STORAGE_KEY]?.[hostKey];
+      if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+        customPos = {x: saved.x, y: saved.y};
+        scheduleUpdate();
+      }
+    }).catch(() => {});
+  }
+
+  function resetCustomPosition() {
+    customPos = null;
+    persistCustomPosition(null);
+    scheduleUpdate();
+  }
+
   function position() {
     if (panel.hidden) return;
+    if (customPos) {
+      applyPosition(customPos.x, customPos.y);
+      return;
+    }
     const rect = activeVideoRect();
-    const right = rect ? Math.min(innerWidth - 8, rect.right - 8) : innerWidth - 16;
-    const top = rect ? Math.max(8, rect.top + 8) : 16;
-    panel.style.left = `${Math.max(8, right - panel.offsetWidth)}px`;
-    panel.style.top = `${Math.max(8, Math.min(top, innerHeight - panel.offsetHeight - 8))}px`;
+    const right = rect ? Math.min(innerWidth - VIEWPORT_MARGIN_PX, rect.right - VIEWPORT_MARGIN_PX) : innerWidth - 16;
+    const top = rect ? Math.max(VIEWPORT_MARGIN_PX, rect.top + VIEWPORT_MARGIN_PX) : 16;
+    applyPosition(right - panel.offsetWidth, top);
   }
 
   function rowFor(item) {
@@ -293,7 +372,8 @@
       item.is_active !== streams[index].is_active || item.is_prefetched !== streams[index].is_prefetched);
     streams = next;
     panel.hidden = !(videos.size || streams.length);
-    toggle.textContent = `▶ 下载该视频 (${streams.length})`;
+    toggle.textContent = streams.length ? `↓ 下载 ${streams.length}` : "↓ 下载";
+    toggle.setAttribute("aria-label", `NovaIDM 下载视频 (${streams.length})`);
     if (changed && !dropdown.hidden) renderStreams();
     position();
   }
@@ -323,12 +403,95 @@
 
   function setDropdown(open) {
     dropdown.hidden = !open;
+    panel.classList.toggle("nova-open", open);
     toggle.setAttribute("aria-expanded", String(open));
     if (open) renderStreams();
     scheduleUpdate();
   }
 
-  toggle.addEventListener("click", () => setDropdown(dropdown.hidden));
+  function startDrag(event) {
+    if (!event.isPrimary) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest(".nova-close")) return;
+    const rect = panel.getBoundingClientRect();
+    dragState = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false
+    };
+    window.addEventListener("pointermove", moveDrag, true);
+    window.addEventListener("pointerup", endDrag, true);
+    window.addEventListener("pointercancel", endDrag, true);
+  }
+
+  function moveDrag(event) {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const dx = event.clientX - dragState.startX;
+    const dy = event.clientY - dragState.startY;
+    if (!dragState.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      dragState.moved = true;
+      panel.classList.add("nova-dragging");
+      try {
+        bar.setPointerCapture(event.pointerId);
+      } catch {}
+    }
+    event.preventDefault();
+    customPos = applyPosition(dragState.originX + dx, dragState.originY + dy);
+  }
+
+  function endDrag(event) {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const wasMoved = dragState.moved;
+    const pointerId = dragState.pointerId;
+    dragState = null;
+    window.removeEventListener("pointermove", moveDrag, true);
+    window.removeEventListener("pointerup", endDrag, true);
+    window.removeEventListener("pointercancel", endDrag, true);
+    panel.classList.remove("nova-dragging");
+    try {
+      if (bar.hasPointerCapture?.(pointerId)) bar.releasePointerCapture(pointerId);
+    } catch {}
+    if (wasMoved && customPos) {
+      suppressClickUntil = Date.now() + 250;
+      persistCustomPosition(customPos);
+    }
+  }
+
+  bar.addEventListener("pointerdown", startDrag);
+  dragHandle.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    resetCustomPosition();
+  });
+  dragHandle.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 32 : 12;
+    const moves = {
+      ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step]
+    };
+    if (event.key === "Home" || event.key === "0") {
+      event.preventDefault();
+      resetCustomPosition();
+      return;
+    }
+    const delta = moves[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    customPos = applyPosition(rect.left + delta[0], rect.top + delta[1]);
+    persistCustomPosition(customPos);
+  });
+
+  toggle.addEventListener("click", (event) => {
+    if (Date.now() < suppressClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    setDropdown(dropdown.hidden);
+  });
   close.addEventListener("click", () => {
     dismissed = true;
     panel.hidden = true;
@@ -394,6 +557,7 @@
     }
   });
 
+  restoreCustomPosition();
   document.documentElement.append(host);
   scanVideos();
   new MutationObserver((records) => {
