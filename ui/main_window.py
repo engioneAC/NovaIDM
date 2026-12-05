@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -93,6 +94,65 @@ def _app_icon():
     painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)
+
+
+def _bring_window_to_front(widget):
+    """Reliably bring a Qt top-level window above active browser windows on Windows."""
+    if widget is None:
+        return
+    if widget.isMinimized():
+        widget.showNormal()
+    else:
+        widget.show()
+    widget.raise_()
+    widget.activateWindow()
+
+    if sys.platform != "win32" or QApplication.platformName() == "offscreen":
+        return
+
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+        ASFW_ANY = 0xFFFFFFFF
+
+        user32.AllowSetForegroundWindow(ASFW_ANY)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            # Briefly pulse TOPMOST -> NOTOPMOST to reliably appear over Chrome/Edge without sticking forever
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SetActiveWindow(hwnd)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+    except Exception:
+        pass
 
 
 class MainWindow(QMainWindow):
@@ -328,12 +388,7 @@ class MainWindow(QMainWindow):
             self._show_window()
 
     def _show_window(self):
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
+        _bring_window_to_front(self)
 
     def _rebuild_category_tree(self):
         current = self.tree.currentItem()
@@ -537,29 +592,43 @@ class MainWindow(QMainWindow):
     def _next_browser_download(self):
         if (not self._quitting and self._browser_queue and self._add_dialog is None
                 and self._user_dialog is None and QApplication.activeModalWidget() is None):
-            self._open_add(self._browser_queue.popleft())
+            self._open_add(self._browser_queue.popleft(), from_browser=True)
 
-    def _open_add(self, prefill=None):
+    def _open_add(self, prefill=None, *, from_browser=False):
         if self._quitting:
             return
         if self._add_dialog is not None:
-            self._add_dialog.raise_()
-            self._add_dialog.activateWindow()
+            _bring_window_to_front(self._add_dialog)
             return
-        self._show_window()
+        main_hidden = (not self.isVisible()) or self.isMinimized()
+        dialog_parent = None if (from_browser and main_hidden) else self
+        if not from_browser:
+            self._show_window()
         dialog = AddDownloadDialog(
-            self.engine, self.gpt_service, prefill=prefill, parent=self,
+            self.engine, self.gpt_service, prefill=prefill, parent=dialog_parent,
             config_manager=self.config_manager,
         )
+        if dialog_parent is None:
+            dialog.setWindowFlags(dialog.windowFlags() | Qt.Window)
+            dialog.setWindowIcon(self.windowIcon())
         self._add_dialog = dialog
+        if from_browser:
+            QTimer.singleShot(25, lambda: self._elevate_popup(dialog))
         result = dialog.exec_()
         self._add_dialog = None
         if result == QDialog.Accepted and dialog.task is not None:
             self.statusBar().showMessage(f"已添加：{dialog.task.filename}", 4500)
+            if from_browser and main_hidden and self.tray.isVisible() and self.config_manager.config.show_notifications:
+                self.tray.showMessage("开始下载", dialog.task.filename, QSystemTrayIcon.Information, 3000)
         dialog.deleteLater()
         if not self._quitting:
             self._refresh()
             QTimer.singleShot(0, self._next_browser_download)
+
+    def _elevate_popup(self, dialog):
+        if dialog is self._add_dialog and not self._quitting:
+            _bring_window_to_front(dialog)
+            dialog.start.setFocus(Qt.OtherFocusReason)
 
     def _run_dialog(self, dialog):
         previous = self._user_dialog
