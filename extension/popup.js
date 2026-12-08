@@ -225,11 +225,15 @@ async function refreshTasks() {
   }
 }
 
+let hasNativeToken = false;
+const wakeDesktop = byId("wake-desktop");
+
 function renderStatus(status) {
   const connection = byId("connection");
   connection.textContent = status.online ? "🟢 在线" : "🔴 离线";
   connection.classList.toggle("online", Boolean(status.online));
   connection.classList.toggle("offline", !status.online);
+  wakeDesktop.hidden = Boolean(status.online && hasNativeToken);
 }
 
 async function refreshStatus() {
@@ -331,6 +335,8 @@ function applySettings(settings) {
   byId("floating").checked = settings.showFloatingBar;
   byId("server-url").value = settings.serverUrl;
   byId("token").value = settings.token;
+  hasNativeToken = Boolean(settings.token);
+  byId("auto-wake").checked = settings.autoWakeDesktop;
   applyRuleSettings(settings);
 }
 
@@ -341,7 +347,9 @@ function applyRuleSettings(settings) {
   byId("domains").value = settings.excludedDomains.join(", ");
 }
 
-for (const [id, setting] of [["intercept", "interceptDownloads"], ["floating", "showFloatingBar"]]) {
+for (const [id, setting] of [
+  ["intercept", "interceptDownloads"], ["floating", "showFloatingBar"], ["auto-wake", "autoWakeDesktop"]
+]) {
   const input = byId(id);
   input.addEventListener("change", async () => {
     const checked = input.checked;
@@ -356,6 +364,21 @@ for (const [id, setting] of [["intercept", "interceptDownloads"], ["floating", "
     });
   });
 }
+
+wakeDesktop.addEventListener("click", () => run(wakeDesktop, async () => {
+  wakeDesktop.textContent = "正在唤醒…";
+  try {
+    const settings = await send("WAKE_DESKTOP");
+    byId("server-url").value = settings.serverUrl;
+    byId("token").value = settings.token;
+    hasNativeToken = Boolean(settings.token);
+    showNotice("已连接 NovaIDM 并同步令牌");
+    await refreshStatus();
+    if (currentPanel === "tasks") await refreshTasks();
+  } finally {
+    wakeDesktop.textContent = "唤醒并连接";
+  }
+}));
 
 function bridgeDraft() {
   return {serverUrl: byId("server-url").value.trim(), token: byId("token").value.trim()};
@@ -428,10 +451,11 @@ for (const [index, tab] of tabs.entries()) {
 async function initialize() {
   const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
   tabId = tab?.id;
-  const settings = await send("GET_SETTINGS");
+  const settings = await send("SYNC_NATIVE_CONFIG");
   applySettings(settings);
   byId("intercept").disabled = false;
   byId("floating").disabled = false;
+  byId("auto-wake").disabled = false;
   syncRules.disabled = false;
   await Promise.all([refreshStatus(), refreshMedia()]);
   if (Number.isInteger(tabId)) {

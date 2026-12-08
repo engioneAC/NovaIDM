@@ -3,7 +3,9 @@
   "name": "NovaIDM 下载器与媒体嗅探",
   "description": "将下载发送到 NovaIDM并嗅探网页媒体。",
   "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnIfxqstuXMGSKY5tGZ7sGA2YNCgH6qLK3rniNvZGTuZiEDOq3vSh6SNIh38KilnzyD980w/7aKduuR03lRJ8cEzKkbK0fVCDWYCNC7iQ5K2dqYK2Vz56qok/W1o4pyRP6/gknOpUncer1+fIYmdIYfLy/WD3rRgKsx0bMZwHy+ByzAuTvX+adz+BpasvyEOUA2VNHrenv4J1IoIPIg97/3pNTmQUAJ2qK/BTso4u3gUmEs9uuESh1xrvh2NDaesFnaGAv6VAe0GQ6eEdotFnTuNMgjv9tTKEzj0Yv7FEcQH7LkkWNER8FueXA+vK9w1QJI3LRzh0icjbFLMjIsK3twIDAQAB",
   "permissions": [
+    "nativeMessaging",
     "downloads",
     "webRequest",
     "contextMenus",

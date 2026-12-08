@@ -13,6 +13,7 @@
       <div class="brand"><img src="icons/icon32.png" alt=""><h1>NovaIDM</h1></div>
       <div class="badges">
         <span id="connection" class="pill" role="status">连接中</span>
+        <button id="wake-desktop" type="button" hidden>唤醒并连接</button>
       </div>
     </div>
     <div class="preferences">
@@ -70,6 +71,7 @@
         <input id="server-url" type="url" placeholder="http://127.0.0.1:17890" required>
         <label for="token">API Token（可选）</label>
         <input id="token" type="password" autocomplete="off" spellcheck="false">
+        <label class="switch"><input id="auto-wake" type="checkbox" role="switch" disabled><span>下载时自动唤醒桌面端</span></label>
         <label for="min-size">最小接管大小（MB）</label>
         <input id="min-size" type="number" min="0" step="any" required aria-describedby="size-hint">
         <div id="size-hint" class="meta">设为 0 时，仅按扩展名接管。</div>

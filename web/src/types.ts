@@ -60,7 +60,23 @@ export interface CategoryRule {
 }
 
 
+export interface NativeMessagingStatus {
+  supported: boolean;
+  registered: boolean;
+  chrome: boolean;
+  edge: boolean;
+  host_name: string;
+  extension_id: string;
+  manifest_path: string;
+  host_path: string;
+}
+
 export interface AppConfig {
+  start_on_boot: boolean;
+  autostart_enabled: boolean;
+  auto_register_native_host: boolean;
+  extra_extension_ids: string[];
+  native_messaging_status: NativeMessagingStatus;
   download_dir: string;
   default_threads: number;
   max_concurrent_downloads: number;

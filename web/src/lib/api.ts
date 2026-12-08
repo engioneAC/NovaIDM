@@ -2,6 +2,7 @@ import type {
   AppConfig,
   BrowserDownloadPrefill,
   DownloadTask,
+  NativeMessagingStatus,
   ProbeInfo,
 } from "@/types";
 
@@ -41,6 +42,8 @@ async function requestConfig(method = "GET", body?: Partial<AppConfig>): Promise
 }
 
 export const api = {
+  registerNativeMessaging: () =>
+    request<NativeMessagingStatus>("/api/system/native-messaging/register", { body: {} }),
   getPopup: (id: string) => request<BrowserDownloadPrefill>(`/api/popups/${encodeURIComponent(id)}`),
 
   getTasks: () =>

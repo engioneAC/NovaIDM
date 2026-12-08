@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import io
 import json
 import os
 import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -529,6 +533,231 @@ def test_segmented_download_pause_resume_and_bridge() -> None:
         servers.stop()
 
 
+def test_native_host() -> None:
+    import run
+    from server import native_host
+
+    frame = io.BytesIO()
+    message = {"action": "ping", "label": "中文\r\n"}
+    native_host.write_message(frame, message)
+    raw = frame.getvalue()
+    assert struct.unpack("<I", raw[:4]) == (len(raw[4:]),)
+    assert native_host.read_message(io.BytesIO(raw)) == message
+    assert native_host.read_message(io.BytesIO()) is None
+    for invalid in (b"\x01", raw[:-1], struct.pack("<I", native_host.MAX_MESSAGE + 1), b"\x02\x00\x00\x00[]"):
+        try:
+            native_host.read_message(io.BytesIO(invalid))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid native message was accepted")
+
+    # Use real binary subprocess pipes and trigger host mode via a browser origin.
+    script = """import sys
+from unittest.mock import patch
+import run
+if '--test-windowed' in sys.argv:
+    sys.stdin = sys.stdout = None
+with patch('server.native_host.handle_message', side_effect=lambda msg: msg):
+    raise SystemExit(run.main())
+"""
+    modes = [[], ["--test-windowed"]] if sys.platform == "win32" else [[]]
+    for flags in modes:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script, "chrome-extension://example/", *flags],
+            input=raw, capture_output=True, cwd=APP_ROOT, timeout=10, check=True,
+        )
+        assert result.stdout == raw and not result.stderr
+    with patch.object(sys, "argv", ["run.py", "--native-host"]), patch.object(sys, "stdout", None), \
+            patch("server.native_host.main", side_effect=lambda: 0 if sys.stdout is None else 1):
+        assert run.main() == 0
+
+    with tempfile.TemporaryDirectory() as directory:
+        cfg = ConfigManager(Path(directory) / "config.json").config
+        url = f"http://127.0.0.1:{cfg.bridge_port}"
+        ready = (url, {"pid": 42})
+        with patch.object(native_host, "ConfigManager", return_value=Mock(config=cfg)), \
+                patch.object(native_host, "find_bridge", side_effect=[None, None, ready, ready, ready, None]), \
+                patch.object(native_host.httpx, "Client") as client, \
+                patch.object(native_host, "launch_daemon") as launch, patch.object(native_host.time, "sleep"):
+            reply = native_host.handle_message({"action": "ensure_running"})
+            assert reply == {"ok": True, "launched": True, "running": True, "pid": 42,
+                             "serverUrl": url, "token": cfg.bridge_token, "port": cfg.bridge_port}
+            assert not native_host.handle_message({"action": "launch"})["launched"]
+            assert native_host.handle_message({"action": "show_main"})["ok"]
+            client.return_value.__enter__.return_value.post.assert_called_once_with(
+                f"{url}/api/system/show", headers={"X-NovaIDM-Token": cfg.bridge_token}, timeout=2,
+            )
+            assert not native_host.handle_message({"action": "get_config"})["running"]
+            launch.assert_called_once_with()
+        with patch.object(native_host, "ConfigManager", return_value=Mock(config=cfg)), \
+                patch.object(native_host, "find_bridge", return_value=None), \
+                patch.object(native_host, "launch_daemon"), \
+                patch.object(native_host.time, "monotonic", side_effect=[0, 9]):
+            assert not native_host.handle_message({"action": "ensure_running"})["ok"]
+        with patch.object(native_host.subprocess, "Popen") as popen:
+            native_host.launch_daemon()
+            assert popen.call_args.args[0][-1] == "--minimized"
+            for pipe in ("stdin", "stdout", "stderr"):
+                assert popen.call_args.kwargs[pipe] == subprocess.DEVNULL
+            assert popen.call_args.kwargs["close_fds"]
+            if sys.platform == "win32":
+                assert popen.call_args.kwargs["creationflags"] == (
+                    8 | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                )
+    print("[PASS] Native messaging framing, real subprocess pipes and wake actions")
+
+
+def test_windows_integration() -> None:
+    from core import windows_integration as integration
+
+    extension = json.loads((APP_ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256(base64.b64decode(extension["key"], validate=True)).hexdigest()
+    extension_id = digest[:32].translate(str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+    assert extension_id == integration.FIXED_EXTENSION_ID and "nativeMessaging" in extension["permissions"]
+    extra_id = "a" * 32
+    registry = {}
+    winreg = Mock()
+    for name in ("CreateKey", "OpenKey"):
+        getattr(winreg, name).side_effect = lambda root, path, *args: Mock(
+            __enter__=Mock(return_value=path), __exit__=Mock()
+        )
+    winreg.SetValueEx.side_effect = lambda key, name, _, kind, value: registry.update({(key, name): value})
+
+    def read(key, name):
+        if (key, name) not in registry:
+            raise FileNotFoundError(name)
+        return registry[key, name], winreg.REG_SZ
+
+    winreg.QueryValueEx.side_effect = read
+    winreg.DeleteValue.side_effect = lambda key, name: registry.pop((key, name), None)
+    winreg.DeleteKey.side_effect = lambda root, key: registry.pop((key, ""), None)
+
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        exe = base / "NovaIDM.exe"
+        exe.touch()
+        with patch.object(integration, "get_app_data_dir", return_value=base), \
+                patch.object(integration, "winreg", winreg), patch.object(sys, "executable", str(exe)), \
+                patch.object(sys, "frozen", True, create=True):
+            assert integration.autostart_command() == f'"{exe}" --minimized'
+            assert integration.set_autostart(True)
+            status = integration.register_native_messaging([extra_id, extra_id, extension_id])
+            assert status["chrome"] and status["edge"] and status["registered"]
+            manifest = json.loads(Path(status["manifest_path"]).read_text(encoding="utf-8"))
+            assert manifest == {
+                "name": "com.novaidm.host", "description": "NovaIDM desktop bridge",
+                "path": str(exe), "type": "stdio",
+                "allowed_origins": [f"chrome-extension://{extension_id}/", f"chrome-extension://{extra_id}/"],
+            }
+            assert not integration.unregister_native_messaging()["registered"]
+            assert not integration.set_autostart(False)
+            assert not registry
+        with patch.object(sys, "executable", str(base / "python.exe")), \
+                patch.object(integration, "get_app_data_dir", return_value=base), \
+                patch.object(integration, "winreg", winreg):
+            assert integration.autostart_command() == f'"{base / "pythonw.exe"}" "{APP_ROOT / "run.py"}" --minimized'
+            if sys.platform == "win32":
+                status = integration.register_native_messaging()
+                helper = Path(status["host_path"])
+                assert helper.name == "novaidm_native_host.cmd"
+                assert f'"{base / "python.exe"}" "{APP_ROOT / "run.py"}" --native-host %*' in helper.read_text(encoding="mbcs")
+    print("[PASS] Deterministic extension ID, host registration and startup commands")
+
+
+def test_daemon_process_split() -> None:
+    import run
+    from core import windows_integration
+    from core.gpt_client import GPTService
+    from server import native_host
+    from server.bridge import LocalBridgeServer
+    from server.desktop_daemon import DesktopDaemon
+
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        cfg_mgr = ConfigManager(base / "config.json")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            cfg_mgr.config.bridge_port = listener.getsockname()[1]
+        engine = DownloadEngine(cfg_mgr, TaskDatabase(base / "novaidm.db"))
+        bridge = LocalBridgeServer(cfg_mgr, engine, GPTService(cfg_mgr, engine))
+        daemon = DesktopDaemon(APP_ROOT, cfg_mgr, engine, bridge)
+        child_exit = {"main": None, "popup": None, "reopened": None}
+        children = [Mock(pid=pid, poll=Mock(side_effect=lambda key=key: child_exit[key]))
+                    for pid, key in enumerate(child_exit, 1)]
+        server_url = f"http://127.0.0.1:{cfg_mgr.config.bridge_port}"
+        token = {"X-NovaIDM-Token": cfg_mgr.config.bridge_token}
+        ready = threading.Event()
+        worker = threading.Thread(target=daemon.run, kwargs={"minimized": True, "on_bridge_ready": ready.set})
+        with patch.object(daemon, "_start_tray"), patch.object(daemon, "_watch_clipboard"), \
+                patch("server.desktop_daemon.get_app_data_dir", return_value=base), \
+                patch("server.desktop_daemon.process_window", side_effect=lambda pid: pid * 100), \
+                patch("server.desktop_daemon._bring_hwnd_to_front") as front, \
+                patch("server.desktop_daemon.close_window") as close, \
+                patch.object(daemon, "_spawn", side_effect=children) as spawn, \
+                patch.object(windows_integration, "get_app_data_dir", return_value=base), \
+                patch.object(windows_integration, "set_autostart") as startup, \
+                patch.object(windows_integration, "register_native_messaging", return_value={"registered": True}) as register, \
+                patch.object(windows_integration, "unregister_native_messaging", return_value={"registered": False}):
+            worker.start()
+            try:
+                assert ready.wait(6), bridge.last_error
+                spawn.assert_not_called()
+                assert {"webview", "pythonnet", "clr"}.isdisjoint(sys.modules)
+                with httpx.Client(base_url=server_url, trust_env=False, timeout=5) as client:
+                    with patch.object(sys, "argv", ["run.py"]), \
+                            patch("core.config.ConfigManager", return_value=cfg_mgr), \
+                            patch.object(native_host, "get_app_data_dir", return_value=base), \
+                            patch.object(run, "_acquire_startup_lock", return_value=object()), \
+                            patch.object(run, "_release_startup_lock"), patch.object(run, "_release_existing_bridge") as release:
+                        assert run.main() == 0
+                        release.assert_not_called()
+                    spawn.assert_called_once_with("--ui-window")
+                    assert client.post("/api/system/show", headers=token).is_success
+                    spawn.assert_called_once()
+                    front.assert_called_once_with(100)
+                    denied = client.post("/api/system/native-messaging/register", headers={"Origin": "chrome-extension://test"})
+                    assert denied.status_code == 401
+                    changes = {"start_on_boot": True, "extra_extension_ids": ["a" * 32]}
+                    response = client.post("/api/config", json=changes, headers={"Origin": server_url})
+                    assert response.is_success, response.text
+                    assert response.json()["extra_extension_ids"] == changes["extra_extension_ids"]
+                    assert "native_messaging_status" in response.json()
+                    startup.assert_called_once_with(True)
+                    register.assert_called_once_with(changes["extra_extension_ids"])
+                    register.reset_mock()
+                    assert client.post("/api/system/native-messaging/register", headers={"Origin": server_url}).is_success
+                    register.assert_called_once()
+                    invalid = client.put("/api/config", json={"extra_extension_ids": ["bad"]}, headers=token)
+                    assert invalid.status_code == 422
+                    unregistered = client.post("/api/system/native-messaging/unregister", headers=token)
+                    assert not unregistered.json()["registered"]
+                    assert not cfg_mgr.config.auto_register_native_host
+
+                    child_exit["main"] = 0
+                    assert wait_until(lambda: daemon._main is None)
+                    assert bridge.is_running
+
+                    response = client.post("/api/downloads", json={"url": "https://example.com/a.zip", "show_dialog": True})
+                    assert response.json()["status"] == "dialog_opened"
+                    mode, popup_id = spawn.call_args.args
+                    assert mode == "--popup-window"
+                    assert client.get(f"/api/popups/{popup_id}").is_success
+                    child_exit["popup"] = 0
+                    assert wait_until(lambda: client.get(f"/api/popups/{popup_id}").status_code == 404)
+                    assert {"webview", "pythonnet", "clr"}.isdisjoint(sys.modules)
+                    assert client.post("/api/system/show", headers=token).is_success
+                    assert spawn.call_count == 3
+                    assert client.post("/api/system/shutdown", headers=token).is_success
+            finally:
+                daemon.quit()
+                worker.join(8)
+            assert not worker.is_alive()
+            assert not bridge.is_running
+            close.assert_called_once_with(300)
+    print("[PASS] Headless daemon reuse, show/focus, popup cleanup, integration routes and shutdown")
+
+
 def test_standalone_popup_window() -> None:
     import webview
     from webview.event import Event
@@ -537,41 +766,28 @@ def test_standalone_popup_window() -> None:
     with tempfile.TemporaryDirectory() as directory:
         config = ConfigManager(Path(directory) / "config.json")
         config.config.theme = "dark"
-        bridge = Mock()
-        shell = MicaDesktopShell(APP_ROOT, config, None, None, bridge)
-        shell.window = Mock()
-        shell._popup_ready.set()
-
+        shell = MicaDesktopShell(APP_ROOT, "http://127.0.0.1:17890", config.config)
         popup = Mock(native=None)
-        popup.events.shown = Event(popup)
-        popup.events.shown.set()
-        popup.events.closed = Event(popup, should_lock=True)
-        popup.destroy.side_effect = popup.events.closed.set
+        popup.events.shown = Event(popup, should_lock=True)
         popup.create_file_dialog.return_value = [directory]
-        focused = threading.Event()
-        worker_ids = []
 
-        def create_popup(**kwargs):
-            worker_ids.append(threading.get_ident())
-            return popup
-
-        with patch.object(webview, "create_window", side_effect=create_popup) as create, \
-                patch.object(shell, "_get_hwnd", side_effect=lambda window=None: 321 if window is popup else 123), \
+        with patch.object(webview, "create_window", return_value=popup) as create, \
+                patch.object(webview, "start", side_effect=lambda **_: popup.events.shown.set()) as start, \
+                patch("desktop_shell.get_app_data_dir", return_value=Path(directory)), \
+                patch.object(shell, "_get_hwnd", return_value=321), \
                 patch("desktop_shell._windows_build_number", return_value=22631), \
                 patch("desktop_shell.apply_windows_mica", return_value=True) as apply_mica, \
-                patch("desktop_shell._bring_hwnd_to_front", side_effect=lambda _hwnd: focused.set()) as front, \
+                patch("desktop_shell._bring_hwnd_to_front") as front, \
                 patch.object(shell, "show_window") as show_main:
-            shell._on_browser_download_request({"popup_id": "test-capture"})
-            assert focused.wait(timeout=3)
-            assert worker_ids and worker_ids[0] != threading.get_ident()
-            show_main.assert_not_called()
-            shell.window.show.assert_not_called()
+            assert shell.run("test-capture") == 0
             front.assert_called_once_with(321)
             args = create.call_args.kwargs
-            assert args["title"] == "新建下载 · NovaIDM"
+            assert args["title"] == "???? ? NovaIDM"
             assert (args["width"], args["height"], args["min_size"]) == (540, 540, (420, 190))
             assert args["frameless"] and args["transparent"] and not args["easy_drag"]
             assert parse_qs(urlsplit(args["url"]).query) == {"mode": ["popup"], "popupId": ["test-capture"]}
+            assert start.call_args.kwargs["private_mode"]
+            assert start.call_args.kwargs["storage_path"] is None
             apply_mica.assert_called_once_with(321, dark=True, form=None)
 
             api = args["js_api"]
@@ -586,10 +802,6 @@ def test_standalone_popup_window() -> None:
             popup.resize.assert_called_once_with(460, 220)
             popup.create_file_dialog.assert_called_once_with(webview.FileDialog.FOLDER, directory=directory)
             popup.destroy.assert_called_once_with()
-            shell.window.minimize.assert_not_called()
-            shell.window.destroy.assert_not_called()
-            assert not shell._popups
-            bridge.discard_popup.assert_called_once_with("test-capture")
             api.show_main_window()
             show_main.assert_called_once_with()
     print("[PASS] Standalone popup creation, native API routing and cleanup")
@@ -1079,6 +1291,9 @@ def test_extended_bridge_apis() -> None:
 
 
 if __name__ == "__main__":
+    test_native_host()
+    test_windows_integration()
+    test_daemon_process_split()
     test_batch_and_categories()
     test_extensionless_media_magic_bytes_and_custom_categories()
     test_dash_dual_track_ffmpeg_mux_via_bridge()

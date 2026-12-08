@@ -1,4 +1,5 @@
 import { Copy, FolderOpen, Puzzle } from "lucide-react";
+import { NativeMessagingPanel } from "@/components/NativeMessagingPanel";
 import {
   Button,
   Dialog,
@@ -8,13 +9,14 @@ import {
   Input,
 } from "@/components/ui/primitives";
 import { copyToClipboard, getNativeApi } from "@/lib/native";
-import type { AppConfig } from "@/types";
+import type { AppConfig, NativeMessagingStatus } from "@/types";
 import { cn } from "@/lib/utils";
 
 interface ExtensionModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   config: AppConfig | null;
+  onNativeMessagingChange: (status: NativeMessagingStatus) => void;
   bridgeOnline: boolean;
   onNotify: (msg: string) => void;
 }
@@ -23,6 +25,7 @@ export function ExtensionModal({
   open,
   onOpenChange,
   config,
+  onNativeMessagingChange,
   bridgeOnline,
   onNotify,
 }: ExtensionModalProps) {
@@ -75,8 +78,14 @@ export function ExtensionModal({
           <ol className="space-y-1.5 pl-4 text-muted-foreground list-decimal">
             <li>在 Chrome 打开 <code className="rounded bg-black/[0.06] px-1 py-0.5 font-mono text-[11.5px] dark:bg-white/[0.1]">chrome://extensions</code>，或在 Edge 打开 <code className="rounded bg-black/[0.06] px-1 py-0.5 font-mono text-[11.5px] dark:bg-white/[0.1]">edge://extensions</code>。</li>
             <li>开启右上角「开发者模式」，点击「加载已解压的扩展程序」。</li>
-            <li>选择下方扩展目录，并在扩展设置中核对监听端口与 API Token。</li>
+            <li>选择下方扩展目录。安装后点击扩展中的「唤醒并连接」即可同步连接信息。</li>
           </ol>
+
+          <NativeMessagingPanel
+            status={config?.native_messaging_status}
+            onChange={onNativeMessagingChange}
+            onNotify={onNotify}
+          />
 
           <div className="space-y-1.5">
             <label className="text-[11.5px] font-medium text-muted-foreground">扩展程序目录</label>

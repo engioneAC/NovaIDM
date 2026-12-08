@@ -88,6 +88,9 @@ class AppConfig:
     proxy_url: str = ""  # e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080
     clipboard_monitor: bool = True
     minimize_to_tray: bool = True
+    start_on_boot: bool = False
+    auto_register_native_host: bool = True
+    extra_extension_ids: List[str] = field(default_factory=list)
     show_notifications: bool = True
     auto_categorize_folders: bool = True
     theme: str = "light"  # light | dark (Notion daylight default)
@@ -246,7 +249,9 @@ class ConfigManager:
             self.config.ensure_category_dirs()
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             data = asdict(self.config)
-            self.config_path.write_text(
+            temporary = self.config_path.with_suffix(".tmp")
+            temporary.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            temporary.replace(self.config_path)

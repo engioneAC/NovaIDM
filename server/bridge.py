@@ -33,12 +33,14 @@ from starlette.requests import HTTPConnection
 
 # The desktop launcher imports server and core as top-level packages.
 if __package__ == "server":
+    from core import windows_integration
     from core.batch import extract_urls_from_text, grab_links_from_webpage
     from core.categories import detect_category, infer_filename_from_headers_or_url, sanitize_filename
     from core.config import CategoryRule, ConfigManager, GPTConfig, _DEFAULT_INTERCEPT_EXTENSIONS
     from core.downloader import DownloadEngine, compute_file_hashes, find_ffmpeg
     from core.gpt_client import GPTService, GPTServiceError
 else:
+    from ..core import windows_integration
     from ..core.batch import extract_urls_from_text, grab_links_from_webpage
     from ..core.categories import detect_category, infer_filename_from_headers_or_url, sanitize_filename
     from ..core.config import CategoryRule, ConfigManager, GPTConfig, _DEFAULT_INTERCEPT_EXTENSIONS
@@ -552,25 +554,55 @@ class LocalBridgeServer:
                     "gpt_configured": self.gpt_service.is_configured(),
                     "gpt_model": config.gpt.model, "port": config.bridge_port}
 
-        def queue_system_action(request: Request, background: BackgroundTasks,
-                                callback: Callable[[], None] | None) -> Dict[str, str]:
+        def require_local_system(request: Request, *, allow_web_ui: bool = False) -> None:
             if not request.client or not _is_loopback(request.client.host):
                 raise HTTPException(403, "此操作仅允许本机调用。")
-            # The middleware validates supplied tokens. Here a token is mandatory.
-            if not request.headers.get("X-NovaIDM-Token"):
+            origin = request.headers.get("Origin")
+            same_origin = origin == f"{request.url.scheme}://{request.url.netloc}"
+            if not request.headers.get("X-NovaIDM-Token") and not (allow_web_ui and same_origin):
                 raise HTTPException(401, "此操作需要 NovaIDM 令牌。")
+
+        def require_system_callback(callback: Callable[[], None] | None) -> Callable[[], None]:
             if callback is None:
                 raise HTTPException(503, "此操作当前不可用。")
-            background.add_task(callback)
-            return {"status": "ok"}
+            return callback
 
         @app.post("/api/system/shutdown")
         def shutdown(request: Request, background: BackgroundTasks) -> Dict[str, str]:
-            return queue_system_action(request, background, self.on_shutdown_request)
+            require_local_system(request)
+            background.add_task(require_system_callback(self.on_shutdown_request))
+            return {"status": "ok"}
 
         @app.post("/api/system/show")
-        def show(request: Request, background: BackgroundTasks) -> Dict[str, str]:
-            return queue_system_action(request, background, self.on_show_request)
+        def show(request: Request) -> Dict[str, str]:
+            require_local_system(request)
+            callback = require_system_callback(self.on_show_request)
+            try:
+                callback()
+            except OSError as exc:
+                raise HTTPException(503, "无法打开 NovaIDM 窗口。") from exc
+            return {"status": "ok"}
+
+        @app.post("/api/system/native-messaging/register")
+        def register_native_host(request: Request) -> Dict[str, Any]:
+            require_local_system(request, allow_web_ui=True)
+            try:
+                return windows_integration.register_native_messaging(self.config_manager.config.extra_extension_ids)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(500, f"无法注册浏览器自动唤醒：{exc}") from exc
+
+        @app.post("/api/system/native-messaging/unregister")
+        def unregister_native_host(request: Request) -> Dict[str, Any]:
+            require_local_system(request, allow_web_ui=True)
+            try:
+                status = windows_integration.unregister_native_messaging()
+                cfg = deepcopy(self.config_manager.config)
+                if cfg.auto_register_native_host:
+                    cfg.auto_register_native_host = False
+                    self.config_manager.save(cfg)
+                return status
+            except OSError as exc:
+                raise HTTPException(500, f"无法取消注册浏览器自动唤醒：{exc}") from exc
 
         @app.get("/api/tasks")
         def tasks() -> Dict[str, Any]:
@@ -717,12 +749,19 @@ class LocalBridgeServer:
             data["extension_dir"] = str(_extension_dir())
             data["gpt_configured"] = self.gpt_service.is_configured()
             data["default_intercept_extensions"] = _DEFAULT_INTERCEPT_EXTENSIONS.split()
+            data["autostart_enabled"] = (
+                windows_integration.get_autostart_status() if windows_integration.winreg is not None else cfg.start_on_boot
+            )
+            data["native_messaging_status"] = windows_integration.get_native_messaging_status()
             return data
 
         @app.get("/api/config")
-        def get_config() -> Dict[str, Any]:
+        def get_config(request: Request) -> Dict[str, Any]:
+            if request.headers.get("Origin") and not request.headers.get("X-NovaIDM-Token"):
+                require_local_system(request, allow_web_ui=True)
             return _serialize_config()
 
+        @app.post("/api/config")
         @app.put("/api/config")
         async def update_config(request: Request) -> Dict[str, Any]:
             try:
@@ -733,6 +772,19 @@ class LocalBridgeServer:
                 raise HTTPException(422, "配置内容必须是 JSON 对象。")
             old = self.config_manager.config
             cfg = deepcopy(old)
+            integration_keys = {"start_on_boot", "auto_register_native_host", "extra_extension_ids"}
+            if integration_keys.intersection(body):
+                require_local_system(request, allow_web_ui=True)
+            for key in ("start_on_boot", "auto_register_native_host"):
+                if key in body:
+                    if not isinstance(body[key], bool):
+                        raise HTTPException(422, f"{key} 必须为布尔值。")
+                    setattr(cfg, key, body[key])
+            if "extra_extension_ids" in body:
+                try:
+                    cfg.extra_extension_ids = windows_integration.normalize_extension_ids(body["extra_extension_ids"])
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
 
             gpt_raw = body.get("gpt")
             if isinstance(gpt_raw, dict):
@@ -802,6 +854,19 @@ class LocalBridgeServer:
                 self.config_manager.config = old
                 raise HTTPException(500, f"无法保存配置：{exc}") from exc
             self.engine.apply_config_updates()
+            try:
+                if "start_on_boot" in body and (
+                    cfg.start_on_boot != old.start_on_boot
+                    or cfg.start_on_boot != windows_integration.get_autostart_status()
+                ):
+                    windows_integration.set_autostart(cfg.start_on_boot)
+                if (cfg.auto_register_native_host and not old.auto_register_native_host) or (
+                    cfg.extra_extension_ids != old.extra_extension_ids
+                    and (cfg.auto_register_native_host or windows_integration.get_native_messaging_status()["registered"])
+                ):
+                    windows_integration.register_native_messaging(cfg.extra_extension_ids)
+            except OSError as exc:
+                raise HTTPException(500, f"设置已保存，但 Windows 集成更新失败：{exc}") from exc
             return _serialize_config()
 
         @app.get("/api/config/extension")
@@ -870,7 +935,11 @@ class LocalBridgeServer:
                         ):
                             self._pending_popups.popitem(last=False)
                         self._pending_popups[popup_id] = {"expires_at": now + 600, "payload": dialog_payload}
-                    callback({**dialog_payload, "popup_id": popup_id})
+                    try:
+                        callback({**dialog_payload, "popup_id": popup_id})
+                    except OSError as exc:
+                        self.discard_popup(popup_id)
+                        raise HTTPException(503, "无法打开下载确认窗口。") from exc
                 else:
                     self.broadcast_event("browser_download_requested", dialog_payload)
                 return {"status": "dialog_opened", "url": data["url"]}

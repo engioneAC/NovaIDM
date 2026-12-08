@@ -8,7 +8,6 @@ import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { RightDrawer } from "@/components/RightDrawer";
 import { AddDownloadModal } from "@/components/AddDownloadModal";
 import { BatchModal } from "@/components/BatchModal";
-import { ExtensionModal } from "@/components/ExtensionModal";
 import { CommandPalette } from "@/components/CommandPalette";
 import { ClipboardToast } from "@/components/ClipboardToast";
 import { api } from "@/lib/api";
@@ -23,6 +22,7 @@ import type {
 import { ACTIVE_STATUSES, CATEGORY_FALLBACK_LABELS } from "@/lib/utils";
 
 const SettingsModal = lazy(() => import("@/components/SettingsModal").then((module) => ({ default: module.SettingsModal })));
+const ExtensionModal = lazy(() => import("@/components/ExtensionModal").then((module) => ({ default: module.ExtensionModal })));
 const StandaloneDownloadPopup = lazy(() =>
   import("@/components/StandaloneDownloadPopup").then((module) => ({ default: module.StandaloneDownloadPopup }))
 );
@@ -81,7 +81,7 @@ function MainApp() {
   const [inspectedId, setInspectedId] = useState<string | null>(null);
 
   // Modals & Toasts
-  const [addOpen, setAddOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(() => new URLSearchParams(location.search).get("addDownload") === "1");
   const [addPrefill, setAddPrefill] = useState<BrowserDownloadPrefill | null>(null);
   const [batchOpen, setBatchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -159,6 +159,10 @@ function MainApp() {
       // ignore
     }
   }, []);
+
+  useEffect(() => {
+    if (extensionOpen || settingsOpen) void refreshConfig();
+  }, [extensionOpen, settingsOpen, refreshConfig]);
 
   // Initial load
   useEffect(() => {
@@ -590,13 +594,20 @@ function MainApp() {
             />
           </Suspense>
         )}
-        <ExtensionModal
-          open={extensionOpen}
-          onOpenChange={setExtensionOpen}
-          config={config}
-          bridgeOnline={bridgeOnline}
-          onNotify={notify}
-        />
+        {extensionOpen && (
+          <Suspense fallback={null}>
+            <ExtensionModal
+              open={extensionOpen}
+              onOpenChange={setExtensionOpen}
+              config={config}
+              onNativeMessagingChange={(status) =>
+                setConfig((current) => current ? { ...current, native_messaging_status: status } : current)
+              }
+              bridgeOnline={bridgeOnline}
+              onNotify={notify}
+            />
+          </Suspense>
+        )}
         <CommandPalette
           open={commandOpen}
           onOpenChange={setCommandOpen}

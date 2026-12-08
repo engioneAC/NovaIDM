@@ -24,6 +24,7 @@ import {
   Textarea,
 } from "@/components/ui/primitives";
 import { api } from "@/lib/api";
+import { NativeMessagingPanel } from "@/components/NativeMessagingPanel";
 import { copyToClipboard, getNativeApi } from "@/lib/native";
 import type { AppConfig, CategoryRule } from "@/types";
 import { cn } from "@/lib/utils";
@@ -63,6 +64,7 @@ export function SettingsModal({
   const [selectedCatKey, setSelectedCatKey] = useState("General");
   const [extText, setExtText] = useState("");
   const [domainsText, setDomainsText] = useState("");
+  const [extraIdsText, setExtraIdsText] = useState("");
   const [newCatName, setNewCatName] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -70,10 +72,11 @@ export function SettingsModal({
   useEffect(() => {
     if (!open || !config) return;
     const clone: AppConfig = JSON.parse(JSON.stringify(config));
-    setDraft(clone);
+    setDraft({ ...clone, start_on_boot: clone.autostart_enabled ?? clone.start_on_boot });
     setSelectedCatKey("General");
     setExtText((clone.intercept_extensions || []).join(" "));
     setDomainsText((clone.excluded_domains || []).join("\n"));
+    setExtraIdsText((clone.extra_extension_ids || []).join("\n"));
     setNewCatName("");
   }, [open, config]);
 
@@ -144,6 +147,7 @@ export function SettingsModal({
     try {
       const payload: Partial<AppConfig> = {
         ...draft,
+        extra_extension_ids: extraIdsText.split(/[,，\s]+/).filter(Boolean),
         intercept_extensions: extText
           .split(/[,，\s]+/)
           .map((s) => s.trim().toLowerCase().replace(/^\./, ""))
@@ -293,6 +297,14 @@ export function SettingsModal({
                   </div>
 
                   <div className="space-y-2.5 border-t border-black/[0.06] pt-3 dark:border-white/[0.07]">
+                    <label className="flex cursor-pointer items-center justify-between">
+                      <span>开机自动启动并静默常驻托盘</span>
+                      <Switch
+                        checked={draft.start_on_boot}
+                        disabled={!draft.native_messaging_status?.supported}
+                        onCheckedChange={(v) => update("start_on_boot", v)}
+                      />
+                    </label>
                     <label className="flex cursor-pointer items-center justify-between">
                       <span>监听剪贴板中的下载链接</span>
                       <Switch
@@ -582,6 +594,23 @@ export function SettingsModal({
               {section === "extension" && (
                 <div className="space-y-4">
                   <h3 className="text-[15px] font-semibold">浏览器桥接服务</h3>
+                  <NativeMessagingPanel
+                    status={draft.native_messaging_status}
+                    onChange={(status) => update("native_messaging_status", status)}
+                    onNotify={onNotify}
+                  />
+                  <label className="flex items-center justify-between">
+                    <span>桌面端启动时自动注册</span>
+                    <Switch
+                      checked={draft.auto_register_native_host}
+                      disabled={!draft.native_messaging_status?.supported}
+                      onCheckedChange={(v) => update("auto_register_native_host", v)}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-muted-foreground">额外扩展 ID（每行一个）</span>
+                    <Textarea value={extraIdsText} onChange={(e) => setExtraIdsText(e.target.value)} rows={2} />
+                  </label>
                   <div className="space-y-1">
                     <label className="text-muted-foreground">本地监听端口（修改后重启生效）</label>
                     <Input

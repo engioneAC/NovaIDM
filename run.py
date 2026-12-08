@@ -1,6 +1,6 @@
 """NovaIDM - Main entry point for the local Windows desktop application.
 
-Default: Windows 11 native Mica desktop shell (pywebview Edge WebView2 + React UI).
+Default: headless download daemon with an on-demand Windows Mica window.
 Fallback: Pass `--legacy-qt` to launch the classic PyQt5 desktop window.
 """
 
@@ -22,10 +22,13 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 
-def _release_existing_bridge(config) -> None:
+def _release_existing_bridge(config, *, replace: bool = False, active_url: str | None = None) -> None:
     import httpx
+    from urllib.parse import urlsplit
 
-    host, port = config.bridge_host, config.bridge_port
+    parsed = urlsplit(active_url) if active_url else None
+    host = parsed.hostname if parsed else config.bridge_host
+    port = parsed.port if parsed else config.bridge_port
     if host.lower() == "localhost":
         addresses = ("127.0.0.1", "::1")
     else:
@@ -57,7 +60,9 @@ def _release_existing_bridge(config) -> None:
             except (httpx.HTTPError, ValueError):
                 continue
 
-            if os.name == "nt" and result.status_code in (404, 405):
+            if os.name == "nt" and (
+                result.status_code in (404, 405) or (replace and result.status_code == 401)
+            ):
                 from server.windows_instance import close_legacy_instance
 
                 if not close_legacy_instance(address, port, identity.get("pid"), APP_ROOT):
@@ -158,30 +163,46 @@ def _run_legacy_qt(config_manager, engine, gpt_service, on_bridge_ready=None) ->
     return exit_code
 
 
-def _run_mica_shell(config_manager, engine, gpt_service, on_bridge_ready=None) -> int:
-    from desktop_shell import MicaDesktopShell
-    from server.bridge import LocalBridgeServer
-
-    bridge = LocalBridgeServer(config_manager, engine, gpt_service)
-    shell = MicaDesktopShell(APP_ROOT, config_manager, engine, gpt_service, bridge)
-    return shell.run(on_bridge_ready=on_bridge_ready)
-
-
 def main() -> int:
+    argv = sys.argv[1:]
+    if "--native-host" in argv or any(arg.startswith(("chrome-extension://", "edge-extension://")) for arg in argv):
+        from server.native_host import main as native_main
+
+        return native_main()
+
     # Windows GUI launchers leave both streams unset for the lifetime of the process.
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-    legacy_qt = "--legacy-qt" in sys.argv
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--legacy-qt", action="store_true")
+    parser.add_argument("--replace", action="store_true")
+    parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--ui-window", action="store_true")
+    parser.add_argument("--popup-window")
+    parser.add_argument("--bridge-port", type=int)
+    parser.add_argument("--add-download", action="store_true")
+    args = parser.parse_args(argv)
 
     from core.config import ConfigManager
-    from core.database import TaskDatabase
-    from core.downloader import DownloadEngine
-    from core.gpt_client import GPTService
+    from server.native_host import bridge_url, find_bridge
+
+    if args.ui_window or args.popup_window:
+        from desktop_shell import MicaDesktopShell
+
+        config = ConfigManager().config
+        url = bridge_url(config.bridge_host, args.bridge_port or config.bridge_port)
+        return MicaDesktopShell(APP_ROOT, url, config).run(args.popup_window, add_download=args.add_download)
+
+    import httpx
 
     startup_lock = _acquire_startup_lock()
+    if os.name == "nt" and startup_lock is None:
+        return 1
     lock_released = False
 
     def release_lock() -> None:
@@ -192,20 +213,46 @@ def main() -> int:
 
     try:
         config_manager = ConfigManager()
-        _release_existing_bridge(config_manager.config)
+        config = config_manager.config
+        active_url = None
+        with httpx.Client(timeout=1, trust_env=False) as client:
+            existing = find_bridge(client, config)
+            if existing:
+                active_url, _ = existing
+                if not args.replace and not args.legacy_qt:
+                    if args.minimized:
+                        return 0
+                    try:
+                        response = client.post(
+                            f"{active_url}/api/system/show", headers={"X-NovaIDM-Token": config.bridge_token},
+                        )
+                        if response.is_success:
+                            return 0
+                        if response.status_code not in (404, 405):
+                            return 1
+                    except httpx.HTTPError:
+                        return 1
+        _release_existing_bridge(config, replace=args.replace, active_url=active_url)
+
+        from core.database import TaskDatabase
+        from core.downloader import DownloadEngine
+        from core.gpt_client import GPTService
+        from server.desktop_daemon import DesktopDaemon, sync_windows_integration
+
+        sync_windows_integration(config)
         db = TaskDatabase()
         engine = DownloadEngine(config_manager, db)
         gpt_service = GPTService(config_manager, engine)
 
-        if not legacy_qt:
-            try:
-                import webview  # noqa: F401
+        if args.legacy_qt:
+            return _run_legacy_qt(config_manager, engine, gpt_service, on_bridge_ready=release_lock)
 
-                return _run_mica_shell(config_manager, engine, gpt_service, on_bridge_ready=release_lock)
-            except ImportError:
-                pass
+        from server.bridge import LocalBridgeServer
 
-        return _run_legacy_qt(config_manager, engine, gpt_service, on_bridge_ready=release_lock)
+        bridge = LocalBridgeServer(config_manager, engine, gpt_service)
+        return DesktopDaemon(APP_ROOT, config_manager, engine, bridge).run(
+            minimized=args.minimized, on_bridge_ready=release_lock,
+        )
     finally:
         release_lock()
 

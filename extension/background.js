@@ -1,6 +1,7 @@
 const defaults = {
   serverUrl: "http://127.0.0.1:17890",
   token: "",
+  autoWakeDesktop: true,
   interceptDownloads: true,
   minInterceptSizeMB: 1,
   showFloatingBar: true,
@@ -166,7 +167,7 @@ function bridgeAddress(value) {
 
 async function saveSettings(changes) {
   const clean = {};
-  for (const key of ["interceptDownloads", "showFloatingBar", "showDialog"]) {
+  for (const key of ["interceptDownloads", "showFloatingBar", "showDialog", "autoWakeDesktop"]) {
     if (typeof changes[key] === "boolean") clean[key] = changes[key];
   }
   for (const key of ["interceptExtensions", "excludedDomains"]) {
@@ -198,7 +199,9 @@ async function request(settings, path, {method = "GET", body, timeout = 5000} = 
   const data = await response.json().catch(() => null);
   if (!response.ok || data?.status === "error" || data?.success === false || data?.ok === false) {
     const message = data?.error || data?.message || data?.detail;
-    throw new Error(typeof message === "string" ? message : `NovaIDM 请求失败 (HTTP ${response.status})`);
+    const error = new Error(typeof message === "string" ? message : `NovaIDM 请求失败 (HTTP ${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return data ?? {};
 }
@@ -231,6 +234,43 @@ function ping(settings, force = false) {
   }).catch(() => ({online: false}));
   pingCache = entry;
   return entry.promise;
+}
+
+let wakeInFlight;
+
+async function syncNativeConfig(settings, action) {
+  const reply = await chrome.runtime.sendNativeMessage("com.novaidm.host", {action});
+  if (!reply?.ok || !reply.serverUrl || !reply.token) {
+    throw new Error(reply?.error || "桌面端自动唤醒不可用，请在 NovaIDM 中注册浏览器集成。");
+  }
+  const saved = await saveSettings({serverUrl: reply.serverUrl, token: reply.token});
+  return {...settings, serverUrl: saved.serverUrl, token: saved.token};
+}
+
+function wakeDesktopApp(settings) {
+  if (!wakeInFlight) {
+    wakeInFlight = syncNativeConfig(settings, "ensure_running")
+      .then(({serverUrl, token}) => ({serverUrl, token}))
+      .finally(() => { wakeInFlight = undefined; });
+  }
+  return wakeInFlight.then((connection) => ({...settings, ...connection}));
+}
+
+async function postDownload(settings, path, body, timeout) {
+  let connection = settings;
+  let woke = false;
+  if (settings.autoWakeDesktop && !(await ping(settings, true)).online) {
+    connection = await wakeDesktopApp(settings);
+    woke = true;
+  }
+  const options = {method: "POST", body, timeout};
+  try {
+    return await request(connection, path, options);
+  } catch (error) {
+    // An explicit authentication rejection guarantees the POST did not create a task.
+    if (!settings.autoWakeDesktop || woke || error.status !== 401) throw error;
+    return request(await wakeDesktopApp(settings), path, options);
+  }
 }
 
 async function cookieHeader(url, storeId) {
@@ -272,10 +312,7 @@ async function downloadPayload(item, tab, storeId, allowCookies = true) {
 
 async function sendDownload(settings, item, tab, storeId, allowCookies) {
   const body = await downloadPayload(item, tab, storeId, allowCookies);
-  return request(settings, "/api/downloads", {
-    method: "POST",
-    body: {...body, show_dialog: settings.showDialog}
-  });
+  return postDownload(settings, "/api/downloads", {...body, show_dialog: settings.showDialog});
 }
 
 async function intercept(download) {
@@ -291,32 +328,31 @@ async function intercept(download) {
   const meetsSize = settings.minInterceptSizeMB > 0 && size >= settings.minInterceptSizeMB * 1024 ** 2;
   if (!meetsSize && ![filename, filenameFromUrl(url), filenameFromUrl(original)]
       .some((name) => settings.interceptExtensions.includes(suffix(name)))) return;
-  if (!(await ping(settings)).online) return;
-
-  const referer = httpUrl(download.referrer)?.href;
-  const tabs = referer ? await chrome.tabs.query({}).catch(() => []) : [];
-  const tab = tabs.find((candidate) => candidate.url === referer &&
-    Boolean(candidate.incognito) === Boolean(download.incognito));
-  const storeId = await cookieStoreFor(tab, download.incognito);
-  const body = await downloadPayload({url: url.href, filename, referer}, tab, storeId,
-    !download.incognito || Boolean(storeId));
+  if (!settings.autoWakeDesktop && !(await ping(settings)).online) return;
   const [current] = await chrome.downloads.search({id: download.id});
-  if (current?.state !== "in_progress") return;
+  if (current?.state !== "in_progress" || current.paused) return;
 
-  if (!current.paused) await chrome.downloads.pause(download.id);
+  await chrome.downloads.pause(download.id);
   try {
-    await request(settings, "/api/downloads", {
-      method: "POST", body: {...body, show_dialog: settings.showDialog}
+    const online = (await ping(settings)).online;
+    if (!online && !settings.autoWakeDesktop) throw new Error("NovaIDM 离线");
+    const connection = online ? settings : await wakeDesktopApp(settings);
+    const referer = httpUrl(download.referrer)?.href;
+    const tabs = referer ? await chrome.tabs.query({}).catch(() => []) : [];
+    const tab = tabs.find((candidate) => candidate.url === referer &&
+      Boolean(candidate.incognito) === Boolean(download.incognito));
+    const storeId = await cookieStoreFor(tab, download.incognito);
+    const body = await downloadPayload({url: url.href, filename, referer}, tab, storeId,
+      !download.incognito || Boolean(storeId));
+    await request(connection, "/api/downloads", {
+      method: "POST", body: {...body, show_dialog: settings.showDialog},
     });
+    await chrome.downloads.cancel(download.id);
   } catch (error) {
-    if (!current.paused) await chrome.downloads.resume(download.id).catch(() => {});
+    await chrome.downloads.resume(download.id).catch(() => {});
     throw error;
   }
-  const [accepted] = await chrome.downloads.search({id: download.id});
-  if (accepted?.state === "in_progress") {
-    await chrome.downloads.cancel(download.id);
-    await chrome.downloads.erase({id: download.id});
-  }
+  await chrome.downloads.erase({id: download.id});
 }
 
 chrome.downloads.onCreated.addListener((download) => {
@@ -1068,6 +1104,13 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+chrome.runtime.onStartup?.addListener(async () => {
+  const settings = await getSettings();
+  if (settings.autoWakeDesktop && !settings.token) {
+    await syncNativeConfig(settings, "get_config").catch(() => {});
+  }
+});
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
     if (info.menuItemId === "grab") {
@@ -1115,6 +1158,15 @@ async function handleMessage(message, sender) {
     case "SAVE_SETTINGS":
       if (!fromPage) return saveSettings(message.settings);
       break;
+    case "WAKE_DESKTOP":
+      if (!fromPage) return wakeDesktopApp(settings);
+      break;
+    case "SYNC_NATIVE_CONFIG":
+      if (!fromPage && !settings.token && settings.autoWakeDesktop) {
+        return syncNativeConfig(settings, "get_config").catch(() => settings);
+      }
+      if (!fromPage) return settings;
+      break;
     case "SYNC_DESKTOP_RULES":
       if (!fromPage) return syncDesktopRules(settings);
       break;
@@ -1129,7 +1181,7 @@ async function handleMessage(message, sender) {
       const items = await Promise.all(message.items.map((item) =>
         downloadPayload({...item, referer: pageReferer(item.referer, tab?.url)},
           tab, storeId, !tab?.incognito || Boolean(storeId))));
-      return post("/api/downloads/batch", {items, auto_start: true}, 15000);
+      return postDownload(settings, "/api/downloads/batch", {items, auto_start: true}, 15000);
     }
     case "GET_TASKS":
       return request(settings, "/api/tasks");
